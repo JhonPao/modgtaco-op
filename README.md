@@ -22,7 +22,7 @@ mando (XInput), con camara independiente y pantalla dividida renderizada sobre D
 
 `NativeUI.dll` **no forma parte de la arquitectura** y no debe copiarse al juego.
 
-> **Estado actual del prototipo:** `build-tools\build.ps1` genera siempre
+> **Artefactos generados por el build:** `build-tools\build.ps1` genera siempre
 > `dist\OfflineCoopMod.asi`, `dist\xinputblock.asi`,
 > `dist\scripts\LemonUI.SHVDN3.dll` y `dist\scripts\OfflineCoop.ini`;
 > `dist\scripts\OfflineCoop.dll` se genera solo cuando
@@ -43,11 +43,30 @@ mando (XInput), con camara independiente y pantalla dividida renderizada sobre D
   `IndiceMandoJ2` es valido en `1..3` (mascara `1 << IndiceMandoJ2`); un valor
   `<= 0` o `> 3` no bloquea el mando 0 (J1), deja la mascara efectiva en `0` y
   registra una advertencia en `xinputblock.log`.
-- `scripts\OfflineCoop.dll` (`src\OfflineCoop\SegundoJugador.3.cs`) **aun no
-  ha sido refactorizado**: conserva `[DllImport("SplitScreen.asi")]` para
-  `Ready`/`SetFrame2` y llama directamente a `XInputGetState` de
-  `xinput1_4.dll`. Todavia no implementa el menu `F10` ni usa las exports
-  `OfflineCoop_*` de `xinputblock.asi`; ese refactor queda pendiente para Fase 3.
+### Modulo C# modular (`src\OfflineCoop\`)
+
+`scripts\OfflineCoop.dll` se compila a partir de la arquitectura modular de `src\OfflineCoop\`,
+ya refactorizada en Fase 3 (sin el antiguo monolito `SegundoJugador.3.cs`, sin
+`SplitScreen.asi` y sin `NativeUI`):
+
+| Archivo | Funcion |
+| --- | --- |
+| `Config.cs` | Carga y guardado real de `scripts\OfflineCoop.ini` (`GetPrivateProfileStringW` / `WritePrivateProfileStringW`), con validacion de rangos y persistencia desde el menu `F10` y al detectar mandos. |
+| `NativeBridge.cs` | P/Invoke `__cdecl` seguro a `OfflineCoopMod.asi` y `xinputblock.asi` (_api version_ y `Ready` antes de usar exports), con fallback a `XInputGetState` de `xinput1_4.dll` cuando `xinputblock.asi` no esta disponible. |
+| `MandoJ2.cs` | Deteccion dinamica de mandos en `1..3`, reconexion sin bloquear al jugador 1 (indice `0`), filtrado de botones espurios y zona muerta configurable. |
+| `CamaraSplit.cs` | Camaras y renderizado con las APIs modernas `Camera.Create` y `ScriptCameraDirector`, sin warnings obsoletos; aplica modo, sincronia, cuadros por camara y proporciones. |
+| `ArmasSync.cs` | Sincronizacion bidireccional de inventario y deltas de municion entre J1 y J2, incluidas armas cuerpo a cuerpo, con selector de armas. |
+| `Jugador2.cs` | Maquina de estados `EstadoJ2` (pie, apuntar, disparar, cuerpo a cuerpo, vehiculo, pasajero, pausa, muerto), pausa/cinematicas y sin retraso fijo de 300 ms. |
+| `MenuUI.cs` | Menu **LemonUI** en `F10`, mira y selector de armas respetando `Config`, con guardado de `OfflineCoop.ini`; sin `NativeUI`. |
+| `OfflineCoopScript.cs` | Orquestador SHVDN3: carga `Config`, instancia los modulos, atiende las teclas configurables `F5`-`F10` y realiza limpieza completa en `Aborted`. |
+
+---
+
+## Estado y pendientes
+
+- **Implementado en codigo (`main`):** Fases 0, 1, 2 y 3, incluida la arquitectura modular de `src\OfflineCoop\`, el menu `F10` con LemonUI y la lectura/guardado real de `OfflineCoop.ini`.
+- **Pendiente:** pruebas en runtime dentro de GTA V Enhanced (despliegue, carga de `.asi`, mandos, pantalla dividida, menu y persistencia de INI).
+- **Mejora opcional de Fase 4:** hooks globales DXGI (por ejemplo con MinHook) para maxima compatibilidad con overlays.
 
 ---
 
@@ -137,7 +156,8 @@ y no dejes un `SplitScreen.asi` antiguo junto a `OfflineCoopMod.asi`.
 ### Fase 1 - Jugador 2 y segundo mando
 - [ ] Copiar `dist\scripts\OfflineCoop.dll`, `dist\scripts\OfflineCoop.ini` y
       `dist\scripts\LemonUI.SHVDN3.dll` a `<GTA V Enhanced>\scripts\`.
-- [ ] Conectar dos mandos; `XInputGetState(1, ...)` responde (indice 1 = segundo mando).
+- [ ] Conectar dos mandos; `MandoJ2` detecta dinamicamente un mando en `1..3` segun
+      `IndiceMandoJ2` (por defecto, indice 1 = segundo mando).
 - [ ] `F5` crea a Franklin junto a J1 con las armas y la municion copiadas; pulsar `F5`
       otra vez lo elimina y cierra la camara.
 - [ ] Con el mando 2: stick izq. mover, stick der. orientar camara, `LT` apuntar,
@@ -148,13 +168,12 @@ y no dejes un `SplitScreen.asi` antiguo junto a `OfflineCoopMod.asi`.
 
 ### Fase 2 - Pantalla dividida D3D12 (`OfflineCoopMod.asi`)
 - [ ] Copiar `dist\OfflineCoopMod.asi` a la raiz del juego.
-- [ ] `F5` y luego `F6`: no aparece el aviso de modulo no listo (el C# prototipo
-      todavia muestra `SplitScreen.asi no esta listo`); se genera
+- [ ] `F5` y luego `F6`: no aparece el aviso `OfflineCoopMod.asi no esta listo`; se genera
       `OfflineCoopMod.log` en la carpeta del juego con `ganchos instalados` y
       `listo: primer cuadro procesado`.
 - [ ] `F6` cicla sin division -> vertical -> horizontal -> sin division sin parpadeos.
-- [ ] `F7` cambia el retraso de sincronia (0..3 en el prototipo), `F8` los cuadros por
-      camara (1..4) y `F9` alterna proporcion original / llenar pantalla.
+- [ ] `F7` cambia el retraso de sincronia (0..7, tambien en el menu `F10`), `F8` los cuadros
+      por camara (1..4) y `F9` alterna proporcion original / llenar pantalla.
 - [ ] En pausa o menus del juego la imagen vuelve a la vista normal; sin artefactos
       graves ni caida brusca de FPS.
 
