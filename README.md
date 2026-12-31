@@ -14,21 +14,40 @@ mando (XInput), con camara independiente y pantalla dividida renderizada sobre D
 
 | Artefacto | Ubicacion final en GTA V Enhanced | Funcion |
 | --- | --- | --- |
-| `OfflineCoopMod.asi` | Raiz del juego | Plugin C++ de pantalla dividida (hook D3D12/DXGI): captura las dos vistas, compone la division vertical/horizontal, sincronia, cuadros por camara y proporciones; escribe `SplitScreen.log`. |
-| `xinputblock.asi` | Raiz del juego | Plugin C++ que bloquea/aisla el segundo mando para que el juego no lo consuma como J1 y lo deje libre para el jugador 2. |
+| `OfflineCoopMod.asi` | Raiz del juego | Plugin C++ de pantalla dividida (hook D3D12/DXGI): captura las dos vistas, compone la division vertical/horizontal, sincronia, cuadros por camara y proporciones; escribe `OfflineCoopMod.log`. |
+| `xinputblock.asi` | Raiz del juego | Plugin C++ con hooks IAT de XInput que bloquea/aisla el segundo mando para que el juego no lo consuma como J1 y lo deje libre para el jugador 2; escribe `xinputblock.log`. |
 | `scripts\OfflineCoop.dll` | `<GTA V Enhanced>\scripts\` | Script C# (SHVDN3, `net48`/`x64`): crea y controla al jugador 2, camara, movimiento, armas y municion compartidas, dibujo de mira/selector y menu LemonUI; lee `OfflineCoop.ini` y llama a las exportaciones del `.asi`. |
 | `scripts\OfflineCoop.ini` | `<GTA V Enhanced>\scripts\` | Configuracion editable (teclas F5-F10, modelo, modos, mando, interfaz, debug). |
 | `scripts\LemonUI.SHVDN3.dll` | `<GTA V Enhanced>\scripts\` | Unica libreria de menus/interfaz, incluida en `lib\`. |
 
 `NativeUI.dll` **no forma parte de la arquitectura** y no debe copiarse al juego.
 
-> **Estado actual del prototipo:** `build-tools\build.ps1` genera hoy
-> `dist\SplitScreen.asi` (antecesor directo de `OfflineCoopMod.asi`),
-> `dist\scripts\LemonUI.SHVDN3.dll` y `dist\scripts\OfflineCoop.ini`.
-> `dist\xinputblock.asi` se genera solo cuando existan `.cpp` en `src\xinputblock\`,
-> y `dist\scripts\OfflineCoop.dll` solo cuando `lib\ScriptHookVDotNet3.dll` este presente.
-> Hasta que se renombre el artefacto, copia `dist\SplitScreen.asi` a la raiz del juego
-> en lugar de `OfflineCoopMod.asi`.
+> **Estado actual del prototipo:** `build-tools\build.ps1` genera siempre
+> `dist\OfflineCoopMod.asi`, `dist\xinputblock.asi`,
+> `dist\scripts\LemonUI.SHVDN3.dll` y `dist\scripts\OfflineCoop.ini`;
+> `dist\scripts\OfflineCoop.dll` se genera solo cuando
+> `lib\ScriptHookVDotNet3.dll` este presente.
+
+### Exports y lectura de `OfflineCoop.ini` en `main`
+
+- `OfflineCoopMod.asi` (`src\OfflineCoopMod\OfflineCoopMod.cpp`) exporta
+  `GetApiVersion`, `Ready`, `SetFrame2` y `Shutdown` (`extern "C"`). Lee
+  `[Debug] LogActivo` de `scripts\OfflineCoop.ini` al cargarse y escribe
+  `OfflineCoopMod.log` junto al modulo ASI (no junto al ejecutable del juego).
+- `xinputblock.asi` (`src\xinputblock\xinputblock.cpp`) exporta
+  `OfflineCoop_GetApiVersion`, `OfflineCoop_GetRawXInputState`,
+  `OfflineCoop_SetBlockedMask`, `OfflineCoop_GetBlockedMask` y
+  `OfflineCoop_SetEnabled` (`extern "C" __cdecl`, sin decorar, aptos para
+  P/Invoke). Lee `[Debug] LogActivo` y `[Mando] IndiceMandoJ2` de
+  `scripts\OfflineCoop.ini` y escribe `xinputblock.log` junto al modulo ASI.
+  `IndiceMandoJ2` es valido en `1..3` (mascara `1 << IndiceMandoJ2`); un valor
+  `<= 0` o `> 3` no bloquea el mando 0 (J1), deja la mascara efectiva en `0` y
+  registra una advertencia en `xinputblock.log`.
+- `scripts\OfflineCoop.dll` (`src\OfflineCoop\SegundoJugador.3.cs`) **aun no
+  ha sido refactorizado**: conserva `[DllImport("SplitScreen.asi")]` para
+  `Ready`/`SetFrame2` y llama directamente a `XInputGetState` de
+  `xinput1_4.dll`. Todavia no implementa el menu `F10` ni usa las exports
+  `OfflineCoop_*` de `xinputblock.asi`; ese refactor queda pendiente para Fase 3.
 
 ---
 
@@ -73,8 +92,8 @@ powershell -ExecutionPolicy Bypass -File .\build-tools\build.ps1
 
 El script, en orden:
 1. Localiza Visual Studio con `vswhere.exe` y carga `vcvars64.bat`.
-2. Compila `src\OfflineCoopMod\SplitScreen.cpp` -> `dist\SplitScreen.asi`.
-3. Compila `src\xinputblock\*.cpp` -> `dist\xinputblock.asi` (si hay `.cpp`).
+2. Compila `src\OfflineCoopMod\OfflineCoopMod.cpp` -> `dist\OfflineCoopMod.asi`.
+3. Compila `src\xinputblock\*.cpp` -> `dist\xinputblock.asi`.
 4. Si existe `lib\ScriptHookVDotNet3.dll`, ejecuta
    `dotnet build src\OfflineCoop\OfflineCoop.csproj -c Release -o dist\scripts`
    -> `dist\scripts\OfflineCoop.dll`; si falta, avisa y omite este paso.
@@ -89,7 +108,7 @@ siguiente tras cada build.
 
 | Origen (`dist\`) | Destino en `<GTA V Enhanced>\` | Desde |
 | --- | --- | --- |
-| `dist\SplitScreen.asi` | `SplitScreen.asi` (en la arquitectura objetivo: `OfflineCoopMod.asi`) | Fase 2 |
+| `dist\OfflineCoopMod.asi` | `OfflineCoopMod.asi` | Fase 2 |
 | `dist\xinputblock.asi` | `xinputblock.asi` | Fase 3 |
 | `dist\scripts\OfflineCoop.dll` | `scripts\OfflineCoop.dll` | Fase 1 |
 | `dist\scripts\OfflineCoop.ini` | `scripts\OfflineCoop.ini` | Fase 1 |
@@ -98,7 +117,7 @@ siguiente tras cada build.
 **No copiar** a `scripts\`: `ScriptHookVDotNet3.dll` (va en la raiz del juego y en `lib\`
 para compilar), `NativeUI.dll` (no se usa), ni `.pdb`/`.obj`/`.lib`/`.exp` de `build\`.
 Si hay una version anterior del mod en el juego, reemplaza todos los archivos a la vez
-y no dejes `SplitScreen.asi` y `OfflineCoopMod.asi` duplicados.
+y no dejes un `SplitScreen.asi` antiguo junto a `OfflineCoopMod.asi`.
 
 ---
 
@@ -108,9 +127,10 @@ y no dejes `SplitScreen.asi` y `OfflineCoopMod.asi` duplicados.
 - [ ] GTA V Enhanced arranca con `ScriptHookV.dll`, `dinput8.dll`, `ScriptHookVDotNet.asi`,
       `ScriptHookVDotNet2.dll` y `ScriptHookVDotNet3.dll` en la raiz, sin errores de carga.
 - [ ] `ScriptHookVDotNet3.dll` copiado a `lib\` (ver `lib/README.md`).
-- [ ] `.\build-tools\build.ps1` termina sin errores y genera `dist\SplitScreen.asi`,
-      `dist\scripts\LemonUI.SHVDN3.dll` y `dist\scripts\OfflineCoop.ini`; si la referencia
-      SHVDN3 esta presente, genera tambien `dist\scripts\OfflineCoop.dll`.
+- [ ] `.\build-tools\build.ps1` termina sin errores y genera `dist\OfflineCoopMod.asi`,
+      `dist\xinputblock.asi`, `dist\scripts\LemonUI.SHVDN3.dll` y
+      `dist\scripts\OfflineCoop.ini`; si la referencia SHVDN3 esta presente, genera
+      tambien `dist\scripts\OfflineCoop.dll`.
 - [ ] Estructura Fase 0A verificada: `src\OfflineCoop\`, `src\OfflineCoopMod\`,
       `src\xinputblock\`, `config\`, `lib\` y `build-tools\`.
 
@@ -126,10 +146,11 @@ y no dejes `SplitScreen.asi` y `OfflineCoopMod.asi` duplicados.
       `BACK` ver la camara del J2 a pantalla completa.
 - [ ] La municion gastada por J2 se descuenta de J1.
 
-### Fase 2 - Pantalla dividida D3D12 (`SplitScreen.asi` / `OfflineCoopMod.asi`)
-- [ ] Copiar `dist\SplitScreen.asi` a la raiz del juego.
-- [ ] `F5` y luego `F6`: no aparece el aviso `SplitScreen.asi no esta listo`; se genera
-      `SplitScreen.log` en la carpeta del juego con `ganchos instalados` y
+### Fase 2 - Pantalla dividida D3D12 (`OfflineCoopMod.asi`)
+- [ ] Copiar `dist\OfflineCoopMod.asi` a la raiz del juego.
+- [ ] `F5` y luego `F6`: no aparece el aviso de modulo no listo (el C# prototipo
+      todavia muestra `SplitScreen.asi no esta listo`); se genera
+      `OfflineCoopMod.log` en la carpeta del juego con `ganchos instalados` y
       `listo: primer cuadro procesado`.
 - [ ] `F6` cicla sin division -> vertical -> horizontal -> sin division sin parpadeos.
 - [ ] `F7` cambia el retraso de sincronia (0..3 en el prototipo), `F8` los cuadros por
@@ -138,7 +159,7 @@ y no dejes `SplitScreen.asi` y `OfflineCoopMod.asi` duplicados.
       graves ni caida brusca de FPS.
 
 ### Fase 3 - Aislamiento de mando (`xinputblock.asi`)
-- [ ] Copiar `dist\xinputblock.asi` a la raiz del juego (cuando exista su codigo fuente).
+- [ ] Copiar `dist\xinputblock.asi` a la raiz del juego.
 - [ ] El mando 1 mueve exclusivamente a J1 y el mando 2 exclusivamente a J2:
       abrir menus, pausa o entrar en vehiculo no hace que el juego robe el mando 2.
 - [ ] Desconectar/reconectar mandos mantiene los indices asignados y `BloquearMandoEnJuego=1`
@@ -152,7 +173,8 @@ y no dejes `SplitScreen.asi` y `OfflineCoopMod.asi` duplicados.
       proporcion, indice de mando, zona muerta, avisos, mira y selector).
 - [ ] `MostrarAvisos=0`, `MostrarMira=0` y `MostrarSelectorArmas=0` ocultan los
       elementos correspondientes; los cambios persisten tras reiniciar el juego.
-- [ ] `LogActivo=0` desactiva el logging y `LogActivo=1` lo reactiva sin errores.
+- [ ] `LogActivo=0` al arrancar desactiva el logging de ambos `.asi`
+      (`OfflineCoopMod.log` y `xinputblock.log`) y `LogActivo=1` lo activa sin errores.
 
 ### Fase 5 - Integracion final y regresion
 - [ ] Despliegue limpio: raiz con `OfflineCoopMod.asi` y `xinputblock.asi` (mas las DLL
@@ -160,6 +182,7 @@ y no dejes `SplitScreen.asi` y `OfflineCoopMod.asi` duplicados.
       `LemonUI.SHVDN3.dll`; sin `SplitScreen.asi` ni `NativeUI.dll` sobrantes.
 - [ ] Prueba completa en frio: arrancar el juego -> `F5` -> `F6` -> `F7`/`F8`/`F9` ->
       conduccion, combate, cambio de arma, vehiculos, pausa, guardado/carga y salida,
-      sin crashes ni excepciones en `ScriptHookV.log` ni en `SplitScreen.log`.
+      sin crashes ni excepciones en `ScriptHookV.log`, `OfflineCoopMod.log` ni
+      `xinputblock.log`.
 - [ ] Recompilar desde cero con `build-tools\build.ps1` reproduce exactamente el
       contenido de `dist\` y los archivos desplegados coinciden con el commit de `main`.
