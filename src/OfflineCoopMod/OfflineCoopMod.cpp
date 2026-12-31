@@ -7,18 +7,71 @@
 #include <stdio.h>
 #include <d3dcompiler.h>
 #include <string.h>
+#include <stdint.h>
 
-static char gRutaLog[MAX_PATH];
+#define TAM_RUTA 4096
+static char gRutaLog[TAM_RUTA];
 static volatile LONG gLogActivo = 1;
+static HINSTANCE gModulo;
+static INIT_ONCE gInitOnce = INIT_ONCE_STATIC_INIT;
+static volatile LONG gDegradado;
 
 // Escribe cada paso en OfflineCoopMod.log, junto al modulo ASI
-static void Log(const char* texto, long codigo = 0)
+static void EscribirLog(const char* texto, long codigo = 0)
 {
     if (!gLogActivo || !gRutaLog[0]) return;
     FILE* f = fopen(gRutaLog, "a");
     if (!f) return;
     fprintf(f, "%lu %s (0x%08lX)\n", GetTickCount(), texto, (unsigned long)codigo);
     fclose(f);
+}
+
+// Lectura de INI y rutas: se ejecuta una sola vez fuera del loader lock
+static void InicializarConfiguracion()
+{
+    gRutaLog[0] = 0;
+    char rutaModulo[TAM_RUTA] = {};
+    char ini[TAM_RUTA] = {};
+    if (!gModulo) return;
+    DWORD n = GetModuleFileNameA(gModulo, rutaModulo, (DWORD)TAM_RUTA);
+    if (n == 0 || n >= TAM_RUTA) return;
+
+    const char* barra = strrchr(rutaModulo, '\\');
+    size_t largoDir = barra ? (size_t)(barra - rutaModulo + 1) : 0;
+
+    int rl = snprintf(gRutaLog, sizeof(gRutaLog), "%.*sOfflineCoopMod.log", (int)largoDir, rutaModulo);
+    if (rl < 0 || (size_t)rl >= sizeof(gRutaLog)) gRutaLog[0] = 0;
+
+    int ri = snprintf(ini, sizeof(ini), "%.*sscripts\\OfflineCoop.ini", (int)largoDir, rutaModulo);
+    if (ri > 0 && (size_t)ri < sizeof(ini))
+    {
+        // Si el INI falta, GetPrivateProfileInt devuelve el valor por defecto (1)
+        LONG activo = (LONG)GetPrivateProfileIntA("Debug", "LogActivo", 1, ini);
+        gLogActivo = (activo != 0) ? 1 : 0;
+    }
+    else
+    {
+        ini[0] = 0;
+    }
+}
+
+static BOOL CALLBACK InicializarUnaVez(PINIT_ONCE, PVOID, PVOID*)
+{
+    InicializarConfiguracion();
+    if (gRutaLog[0]) DeleteFileA(gRutaLog);
+    EscribirLog("plugin cargado");
+    return TRUE;
+}
+
+static void AsegurarInit()
+{
+    InitOnceExecuteOnce(&gInitOnce, InicializarUnaVez, NULL, NULL);
+}
+
+static void Log(const char* texto, long codigo = 0)
+{
+    AsegurarInit();
+    EscribirLog(texto, codigo);
 }
 
 typedef HRESULT(STDMETHODCALLTYPE* PresentFn)(IDXGISwapChain*, UINT, UINT);
@@ -59,6 +112,7 @@ static CRITICAL_SECTION gCS;
 // capturar = guardar este cuadro; barras = 1 mantiene proporciones
 extern "C" __declspec(dllexport) void SetFrame2(int vista, int modo, int retraso, int capturar, int barras)
 {
+    AsegurarInit();
     gVista = vista & 1;
     gModo = modo;
     gRetraso = retraso & 7;
@@ -69,6 +123,7 @@ extern "C" __declspec(dllexport) void SetFrame2(int vista, int modo, int retraso
 
 extern "C" __declspec(dllexport) int GetApiVersion()
 {
+    AsegurarInit();
     return 1;
 }
 
@@ -78,6 +133,7 @@ static volatile LONG gArrancado;
 // La primera llamada (al pulsar F6) instala los ganchos
 extern "C" __declspec(dllexport) int Ready()
 {
+    AsegurarInit();
     if (InterlockedCompareExchange(&gArrancado, 1, 0) == 0)
     {
         Log("F6: iniciando");
@@ -87,24 +143,66 @@ extern "C" __declspec(dllexport) int Ready()
     return gListo;
 }
 
-// Espera a que la GPU termine todo el trabajo enviado hasta el momento
-static void EsperarGpu()
+static void MarcarDegradado()
 {
-    if (!gFence || !gEvento) return;
-    if (gFence->GetCompletedValue() < gValor)
+    InterlockedExchange(&gDegradado, 1);
+    InterlockedExchange(&gActivo, 0);
+}
+
+// Espera a que la GPU termine todo el trabajo enviado hasta el momento.
+// Devuelve true solo si el fence alcanzo el valor esperado sin error ni timeout.
+static bool EsperarGpu()
+{
+    if (!gFence) return true; // no hay trabajo GPU registrado por este modulo
+    UINT64 completado = gFence->GetCompletedValue();
+    if (completado == UINT64_MAX)
     {
-        if (SUCCEEDED(gFence->SetEventOnCompletion(gValor, gEvento)))
-            WaitForSingleObject(gEvento, 5000);
+        Log("fence: dispositivo removido", E_FAIL);
+        return false;
     }
+    if (completado >= gValor) return true;
+    if (!gEvento)
+    {
+        Log("fence: sin evento de espera", E_FAIL);
+        return false;
+    }
+    HRESULT r = gFence->SetEventOnCompletion(gValor, gEvento);
+    if (FAILED(r))
+    {
+        Log("fence: SetEventOnCompletion fallo", r);
+        return false;
+    }
+    DWORD espera = WaitForSingleObject(gEvento, 5000);
+    if (espera != WAIT_OBJECT_0)
+    {
+        Log(espera == WAIT_TIMEOUT ? "fence: timeout esperando GPU" : "fence: espera fallo", (long)espera);
+        return false;
+    }
+    completado = gFence->GetCompletedValue();
+    if (completado == UINT64_MAX || completado < gValor)
+    {
+        Log("fence: valor no alcanzado tras la espera", (long)completado);
+        return false;
+    }
+    return true;
 }
 
 // Desactiva la composicion y libera los recursos de render de forma segura.
 // No se llama desde DllMain.
 extern "C" __declspec(dllexport) void Shutdown()
 {
+    AsegurarInit();
     InterlockedExchange(&gActivo, 0);
     EnterCriticalSection(&gCS);
-    EsperarGpu();
+    if (!EsperarGpu())
+    {
+        // La GPU no confirmo: dejar vivos recursos, fence y evento.
+        InterlockedExchange(&gDegradado, 1);
+        gListo = 0;
+        LeaveCriticalSection(&gCS);
+        Log("shutdown omitido: GPU no confirmo el fence");
+        return;
+    }
     for (int i = 0; i < 2; i++)
         if (gTex[i]) { gTex[i]->Release(); gTex[i] = NULL; }
     if (gRtv) { gRtv->Release(); gRtv = NULL; }
@@ -175,8 +273,13 @@ static bool Preparar(IDXGISwapChain* sc, const D3D12_RESOURCE_DESC& d)
         return true;
     if (d.Width == 0 || d.Height == 0) return false;
 
-    // No liberar las texturas anteriores mientras la GPU aun las use
-    EsperarGpu();
+    // No liberar ni reutilizar las texturas anteriores si la GPU no confirmo
+    if (!EsperarGpu())
+    {
+        MarcarDegradado();
+        Log("preparar: GPU no confirmo el fence; no se reutilizan texturas");
+        return false;
+    }
     LiberarTexturas();
     D3D12_HEAP_PROPERTIES hp = {};
     hp.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -421,8 +524,21 @@ static void ComponerInterno(IDXGISwapChain* sc)
                     {
                         ID3D12CommandList* l[] = { gList };
                         oExecute(gCola, 1, l);
-                        if (SUCCEEDED(gCola->Signal(gFence, ++gValor)))
-                            EsperarGpu();
+                        UINT64 siguiente = gValor + 1;
+                        if (SUCCEEDED(gCola->Signal(gFence, siguiente)))
+                        {
+                            gValor = siguiente;
+                            if (!EsperarGpu())
+                            {
+                                MarcarDegradado();
+                                Log("componer: GPU no confirmo el fence; se detiene la composicion");
+                            }
+                        }
+                        else
+                        {
+                            MarcarDegradado();
+                            Log("componer: Signal del fence fallo");
+                        }
                     }
                 }
             }
@@ -440,6 +556,7 @@ static void Componer(IDXGISwapChain* sc)
 
 static void STDMETHODCALLTYPE MiExecute(ID3D12CommandQueue* q, UINT n, ID3D12CommandList* const* l)
 {
+    AsegurarInit();
     // Cola grafica usada por el hilo que presenta
     if (q && q->GetDesc().Type == D3D12_COMMAND_LIST_TYPE_DIRECT) gColaHilo = q;
     if (oExecute) oExecute(q, n, l);
@@ -447,20 +564,28 @@ static void STDMETHODCALLTYPE MiExecute(ID3D12CommandQueue* q, UINT n, ID3D12Com
 
 static HRESULT STDMETHODCALLTYPE MiPresent(IDXGISwapChain* sc, UINT s, UINT f)
 {
+    AsegurarInit();
     if (!(f & DXGI_PRESENT_TEST)) Componer(sc);
     return oPresent ? oPresent(sc, s, f) : E_FAIL;
 }
 
 static HRESULT STDMETHODCALLTYPE MiPresent1(IDXGISwapChain1* sc, UINT s, UINT f, const DXGI_PRESENT_PARAMETERS* p)
 {
+    AsegurarInit();
     if (!(f & DXGI_PRESENT_TEST)) Componer(sc);
     return oPresent1 ? oPresent1(sc, s, f, p) : E_FAIL;
 }
 
-// Debe llamarse con gCS tomado, antes del ResizeBuffers original
-static void LiberarAntesDeRedimensionar(DXGI_FORMAT nuevoFormato)
+// Debe llamarse con gCS tomado, antes del ResizeBuffers original.
+// Devuelve false sin liberar nada si la GPU no confirmo el fence.
+static bool LiberarAntesDeRedimensionar(DXGI_FORMAT nuevoFormato)
 {
-    EsperarGpu();
+    if (!EsperarGpu())
+    {
+        MarcarDegradado();
+        Log("resize: GPU no confirmo el fence; se omiten liberaciones");
+        return false;
+    }
     LiberarTexturas();
     if (gRtv) { gRtv->Release(); gRtv = NULL; }
     if (gSrv) { gSrv->Release(); gSrv = NULL; }
@@ -471,12 +596,19 @@ static void LiberarAntesDeRedimensionar(DXGI_FORMAT nuevoFormato)
         gPso = NULL;
         gFormatoPso = DXGI_FORMAT_UNKNOWN;
     }
+    return true;
 }
 
 static HRESULT STDMETHODCALLTYPE MiResizeBuffers(IDXGISwapChain* sc, UINT bc, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags)
 {
+    AsegurarInit();
     EnterCriticalSection(&gCS);
-    LiberarAntesDeRedimensionar(fmt);
+    if (!LiberarAntesDeRedimensionar(fmt))
+    {
+        LeaveCriticalSection(&gCS);
+        Log("resize: omitido por espera de GPU fallida");
+        return E_FAIL;
+    }
     HRESULT r = oResizeBuffers ? oResizeBuffers(sc, bc, w, h, fmt, flags) : E_FAIL;
     LeaveCriticalSection(&gCS);
     return r;
@@ -484,8 +616,14 @@ static HRESULT STDMETHODCALLTYPE MiResizeBuffers(IDXGISwapChain* sc, UINT bc, UI
 
 static HRESULT STDMETHODCALLTYPE MiResizeBuffers1(IDXGISwapChain3* sc, UINT bc, UINT w, UINT h, DXGI_FORMAT fmt, UINT flags, const UINT* nodo, IUnknown* const* cola)
 {
+    AsegurarInit();
     EnterCriticalSection(&gCS);
-    LiberarAntesDeRedimensionar(fmt);
+    if (!LiberarAntesDeRedimensionar(fmt))
+    {
+        LeaveCriticalSection(&gCS);
+        Log("resize1: omitido por espera de GPU fallida");
+        return E_FAIL;
+    }
     HRESULT r = oResizeBuffers1 ? oResizeBuffers1(sc, bc, w, h, fmt, flags, nodo, cola) : E_FAIL;
     LeaveCriticalSection(&gCS);
     return r;
@@ -559,40 +697,17 @@ static DWORD WINAPI Iniciar(LPVOID)
     return 0;
 }
 
-static void InicializarConfiguracion(HINSTANCE h)
-{
-    char rutaModulo[MAX_PATH] = {};
-    DWORD n = GetModuleFileNameA(h, rutaModulo, MAX_PATH);
-    if (n == 0 || n >= MAX_PATH) rutaModulo[MAX_PATH - 1] = 0;
-    lstrcpynA(gRutaLog, rutaModulo, MAX_PATH - 16);
-    char* barra = strrchr(gRutaLog, '\\');
-    lstrcpyA(barra ? barra + 1 : gRutaLog, "OfflineCoopMod.log");
-
-    char dir[MAX_PATH] = {};
-    lstrcpynA(dir, rutaModulo, MAX_PATH);
-    char* bdir = strrchr(dir, '\\');
-    if (bdir) *(bdir + 1) = 0; else dir[0] = 0;
-    char ini[MAX_PATH] = {};
-    lstrcpynA(ini, dir, MAX_PATH - 26);
-    lstrcatA(ini, "scripts\\OfflineCoop.ini");
-    // Si el INI falta, GetPrivateProfileInt devuelve el valor por defecto (1)
-    LONG activo = (LONG)GetPrivateProfileIntA("Debug", "LogActivo", 1, ini);
-    gLogActivo = (activo != 0) ? 1 : 0;
-}
-
 BOOL WINAPI DllMain(HINSTANCE h, DWORD motivo, LPVOID)
 {
     if (motivo == DLL_PROCESS_ATTACH)
     {
         DisableThreadLibraryCalls(h);
         InitializeCriticalSection(&gCS);
-        InicializarConfiguracion(h);
-        if (gRutaLog[0]) DeleteFileA(gRutaLog);
-        Log("plugin cargado");
+        gModulo = h;
     }
     else if (motivo == DLL_PROCESS_DETACH)
     {
-        // Bajo loader lock: solo desactivar; no liberar interfaces COM aqui
+        // Bajo loader lock: solo desactivar; sin I/O, waits ni Release de COM
         InterlockedExchange(&gActivo, 0);
         InterlockedExchange(&gArrancado, 1);
     }
