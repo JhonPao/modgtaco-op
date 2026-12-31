@@ -198,8 +198,8 @@ namespace OfflineCoop
                 _conectado = true;
                 _usandoBypass = nuevoBypass;
                 _estadoActual = nuevoEstado;
-                _botonesAnteriores = 0;
-                _botonesNuevos = nuevoEstado.Gamepad.Buttons;
+                _botonesAnteriores = nuevoEstado.Gamepad.Buttons;
+                _botonesNuevos = 0;
                 _recienConectado = true;
                 ActualizarBloqueoSiCambia();
                 return true;
