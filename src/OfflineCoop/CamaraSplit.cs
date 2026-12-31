@@ -42,7 +42,7 @@ namespace OfflineCoop
         public CamaraSplit(OfflineCoopConfig config)
         {
             _config = config ?? new OfflineCoopConfig();
-            _modo = _config.ModoInicial;
+            _modo = 0;
         }
 
         public bool CambiarModo(Ped p2, out string mensaje)
@@ -55,7 +55,13 @@ namespace OfflineCoop
             }
 
             int nuevoModo = (_modo + 1) % 3;
-            if (nuevoModo != 0 && NativeBridge.Ready() != 1)
+            if (nuevoModo == 0)
+            {
+                CerrarDivision();
+                return true;
+            }
+
+            if (NativeBridge.Ready() != 1)
             {
                 NativeBridge.ReintentarCarga();
                 if (NativeBridge.Ready() != 1)
@@ -63,12 +69,6 @@ namespace OfflineCoop
                     mensaje = "OfflineCoopMod.asi no esta listo";
                     return false;
                 }
-            }
-
-            if (nuevoModo == 0)
-            {
-                CerrarDivision();
-                return true;
             }
 
             if (!CrearCamaraJ2(p2))
@@ -88,6 +88,13 @@ namespace OfflineCoop
                     GameplayCamera.FieldOfView,
                     true,
                     EulerRotationOrder.YXZ);
+                if (_camaraJ1 == null || !_camaraJ1.Exists())
+                {
+                    _camaraJ1 = null;
+                    mensaje = "No se pudo crear la camara del jugador 1";
+                    CerrarDivision();
+                    return false;
+                }
             }
 
             _turno = 0;
@@ -149,8 +156,12 @@ namespace OfflineCoop
         public void CerrarCamaraJ2()
         {
             _vistaJ2Activa = false;
-            if (_modo != 0 && _camaraJ1 != null && _camaraJ1.Exists())
+            if (_modo != 0)
             {
+                if (_camaraJ1 == null || !_camaraJ1.Exists() ||
+                    _camaraJ2 == null || !_camaraJ2.Exists())
+                    return;
+
                 _turno = 0;
                 _camaraJ1.IsActive = true;
                 _camaraJ2.IsActive = false;
@@ -161,8 +172,6 @@ namespace OfflineCoop
                 ScriptCameraDirector.StopRendering(false);
                 _rendering = false;
             }
-
-            EliminarCamara(ref _camaraJ2);
         }
 
         public void ActualizarAlternancia()
@@ -179,21 +188,27 @@ namespace OfflineCoop
                     GameplayCamera.FieldOfView,
                     true,
                     EulerRotationOrder.YXZ);
+                if (_camaraJ1 == null || !_camaraJ1.Exists())
+                {
+                    _camaraJ1 = null;
+                    return;
+                }
             }
 
             _camaraJ1.Position = GameplayCamera.Position;
             _camaraJ1.Rotation = GameplayCamera.Rotation;
             _camaraJ1.FieldOfView = GameplayCamera.FieldOfView;
 
-            ActivarCamaraActual();
             int cuadrosPorCamara = Math.Max(1, _config.CuadrosPorCamara);
             bool capturar = ++_cuadrosEnBloque >= cuadrosPorCamara;
-            NativeBridge.SetFrame2(_turno, _modo, _config.Sincronia, capturar ? 1 : 0, Barras);
             if (capturar)
             {
                 _cuadrosEnBloque = 0;
                 _turno = 1 - _turno;
             }
+            ActivarCamaraActual();
+            // _turno ya representa el frame enviado a NativeBridge en este tick.
+            NativeBridge.SetFrame2(_turno, _modo, _config.Sincronia, capturar ? 1 : 0, Barras);
         }
 
         public void MoverCamaraJ2(Ped p2, MandoJ2 mando, float dt)
@@ -219,6 +234,9 @@ namespace OfflineCoop
 
         public Vector3 ObtenerMirada(Ped p2)
         {
+            if (p2 == null || !p2.Exists())
+                return Vector3.Zero;
+
             float giro = Radianes(_camaraJ2 != null ? _giro : (p2 == null ? 0f : p2.Heading));
             float altura = Radianes(_camaraJ2 != null ? _altura : 0f);
             float cosAltura = (float)Math.Cos(altura);
@@ -270,6 +288,11 @@ namespace OfflineCoop
                 55f,
                 false,
                 EulerRotationOrder.YXZ);
+            if (_camaraJ2 == null || !_camaraJ2.Exists())
+            {
+                _camaraJ2 = null;
+                return false;
+            }
             _camaraJ2.PointAt(_foco + ObtenerMirada(p2) * 10f);
             return true;
         }

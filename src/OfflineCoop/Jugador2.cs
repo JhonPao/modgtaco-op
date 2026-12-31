@@ -1,6 +1,7 @@
 using GTA;
 using GTA.Math;
 using GTA.UI;
+using GTA.Native;
 
 namespace OfflineCoop
 {
@@ -32,6 +33,9 @@ namespace OfflineCoop
         private Vector3 _ultimoObjetivo;
         private bool _tieneUltimoObjetivo;
         private bool _reanudarLimpio;
+        private bool _enMovimiento;
+        private bool _tareasLimpiasPausado;
+        private bool _tareasLimpiasMuerto;
         private int _ultimaAccionVehiculo = int.MinValue;
         private int _ultimoRefrescoVehiculo = int.MinValue;
 
@@ -65,6 +69,14 @@ namespace OfflineCoop
         public bool Crear(out string mensaje)
         {
             mensaje = string.Empty;
+            if (Existe && !_ped.IsDead)
+            {
+                mensaje = "El jugador 2 ya existe";
+                return false;
+            }
+            if (Existe)
+                Quitar();
+
             Ped jugador1 = Game.Player.Character;
             if (jugador1 == null || !jugador1.Exists() || jugador1.IsDead)
             {
@@ -95,6 +107,11 @@ namespace OfflineCoop
             _estado = EstadoJ2.EnPie;
             _ultimaOrden = EstadoJ2.Inactivo;
             _tieneUltimoObjetivo = false;
+            _enMovimiento = false;
+            _tareasLimpiasPausado = false;
+            _tareasLimpiasMuerto = false;
+            _ultimaAccionVehiculo = int.MinValue;
+            _ultimoRefrescoVehiculo = int.MinValue;
             return true;
         }
 
@@ -115,11 +132,23 @@ namespace OfflineCoop
             _ultimaOrden = EstadoJ2.Inactivo;
             _tieneUltimoObjetivo = false;
             _reanudarLimpio = false;
+            _enMovimiento = false;
+            _tareasLimpiasPausado = false;
+            _tareasLimpiasMuerto = false;
+            _ultimaAccionVehiculo = int.MinValue;
+            _ultimoRefrescoVehiculo = int.MinValue;
         }
 
         public void Actualizar(MandoJ2 mando, int gameTimeMs)
         {
-            if (!Existe || _estado == EstadoJ2.Inactivo)
+            if (!Existe)
+            {
+                _estado = EstadoJ2.Inactivo;
+                _ultimaOrden = EstadoJ2.Inactivo;
+                _enMovimiento = false;
+                return;
+            }
+            if (_estado == EstadoJ2.Inactivo)
                 return;
 
             Ped jugador1 = Game.Player.Character;
@@ -128,17 +157,29 @@ namespace OfflineCoop
                 _estado = EstadoJ2.Muerto;
                 _ultimaOrden = EstadoJ2.Inactivo;
                 _tieneUltimoObjetivo = false;
-                if (_camara != null)
-                    _camara.CerrarDivision();
+                _enMovimiento = false;
+                if (!_tareasLimpiasMuerto)
+                {
+                    _ped.Task.ClearAll();
+                    _tareasLimpiasMuerto = true;
+                    if (_camara != null)
+                        _camara.CerrarDivision();
+                }
                 return;
             }
 
             if (JuegoPausado() || !Game.Player.CanControlCharacter)
             {
+                if (_estado != EstadoJ2.Pausado && !_tareasLimpiasPausado)
+                {
+                    _ped.Task.ClearAll();
+                    _tareasLimpiasPausado = true;
+                }
                 _estado = EstadoJ2.Pausado;
                 _ultimaOrden = EstadoJ2.Inactivo;
                 _tieneUltimoObjetivo = false;
                 _reanudarLimpio = true;
+                _enMovimiento = false;
                 return;
             }
 
@@ -149,6 +190,8 @@ namespace OfflineCoop
                 _ultimaOrden = EstadoJ2.Inactivo;
                 _tieneUltimoObjetivo = false;
                 _reanudarLimpio = false;
+                _tareasLimpiasPausado = false;
+                _tareasLimpiasMuerto = false;
             }
 
             NativeBridge.XInputGamepad gamepad = mando != null && mando.Conectado
@@ -228,12 +271,25 @@ namespace OfflineCoop
                 return;
             }
 
+            if (_enMovimiento)
+            {
+                _ped.Task.ClearAll();
+                _enMovimiento = false;
+                _ultimaOrden = EstadoJ2.Inactivo;
+                _tieneUltimoObjetivo = false;
+            }
+
             if (_estado != EstadoJ2.EnPie)
             {
                 if (_ultimaOrden != EstadoJ2.Inactivo)
                     _ped.Task.ClearAll();
                 _ultimaOrden = EstadoJ2.Inactivo;
                 _tieneUltimoObjetivo = false;
+                _enMovimiento = false;
+                _tareasLimpiasPausado = false;
+                _tareasLimpiasMuerto = false;
+                _ultimaAccionVehiculo = int.MinValue;
+                _ultimoRefrescoVehiculo = int.MinValue;
             }
             _estado = EstadoJ2.EnPie;
         }
@@ -309,7 +365,8 @@ namespace OfflineCoop
             if (_armas.IndiceActual != 0)
                 _armas.EquiparDesarmado(Game.Player.Character, _ped);
 
-            if (_ultimaOrden != EstadoJ2.CombateCuerpo)
+            ScriptTaskStatus estadoTarea = _ped.GetScriptTaskStatus(ScriptTaskNameHash.Combat);
+            if (estadoTarea != ScriptTaskStatus.Performing)
                 _ped.Task.CombatHatedTargetsAroundPed(5f, TaskCombatFlags.None);
             _estado = EstadoJ2.CombateCuerpo;
             _ultimaOrden = EstadoJ2.CombateCuerpo;
@@ -333,6 +390,7 @@ namespace OfflineCoop
 
             Vector3 destino = _ped.Position + direccion * 3f;
             AplicarOrden(EstadoJ2.EnPie, destino, correr ? 3f : 1f);
+            _enMovimiento = true;
         }
 
         private Vector3 ObtenerObjetivo()
@@ -348,6 +406,23 @@ namespace OfflineCoop
 
         private void AplicarOrden(EstadoJ2 estado, Vector3 objetivo, float velocidad = 0f)
         {
+            if (estado == EstadoJ2.Disparando || estado == EstadoJ2.Apuntando)
+            {
+                uint hash = _armas.ArmaActualHash;
+                WeaponHash armaHash = (WeaponHash)hash;
+                if (hash == 0xA2719263 || !_ped.Weapons.HasWeapon(armaHash) ||
+                    _ped.Weapons[armaHash].MaxAmmo <= 0 ||
+                    _ped.Weapons[armaHash].Ammo <= 0)
+                {
+                    if (_ultimaOrden == EstadoJ2.Disparando || _ultimaOrden == EstadoJ2.Apuntando)
+                        _ped.Task.ClearAll();
+                    _ultimaOrden = EstadoJ2.Inactivo;
+                    _tieneUltimoObjetivo = false;
+                    _estado = EstadoJ2.EnPie;
+                    return;
+                }
+            }
+
             bool cambioEstado = _ultimaOrden != estado;
             bool cambioObjetivo = !_tieneUltimoObjetivo || _ultimoObjetivo.DistanceTo(objetivo) >= 1.5f;
             bool tareaInactiva;
@@ -361,7 +436,7 @@ namespace OfflineCoop
 
             if (cambioEstado || cambioObjetivo || tareaInactiva)
             {
-                if (_ultimaOrden != EstadoJ2.Inactivo)
+                if (_ultimaOrden != estado && _ultimaOrden != EstadoJ2.Inactivo)
                     _ped.Task.ClearAll();
 
                 if (estado == EstadoJ2.Disparando)
@@ -369,7 +444,8 @@ namespace OfflineCoop
                 else if (estado == EstadoJ2.Apuntando)
                     _ped.Task.AimGunAtPosition(objetivo, -1, false, false);
                 else
-                    _ped.Task.GoStraightTo(objetivo, -1, velocidad, 0f);
+                    Function.Call(Hash.TASK_GO_STRAIGHT_TO_COORD, _ped,
+                        objetivo.X, objetivo.Y, objetivo.Z, velocidad, -1, 40000f, 0f);
 
                 _ultimaOrden = estado;
                 _ultimoObjetivo = objetivo;
