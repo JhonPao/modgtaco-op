@@ -1,6 +1,6 @@
 # OfflineCoop (GTA V Enhanced)
 
-Cooperativo local **offline** en un solo PC: el jugador 1 controla al personaje principal
+Cooperativo local para los papuamigos **offline** en un solo PC: el jugador 1 controla al personaje principal
 (teclado o primer mando) y el jugador 2 controla a un segundo personaje con el segundo
 mando (XInput), con camara independiente y pantalla dividida renderizada sobre Direct3D 12.
 
