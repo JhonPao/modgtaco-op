@@ -1,0 +1,10 @@
+*.obj
+*.lib
+*.exp
+*.pdb
+*.log
+bin/
+obj/
+build/
+dist/
+.vs/
