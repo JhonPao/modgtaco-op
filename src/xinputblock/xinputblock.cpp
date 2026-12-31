@@ -20,6 +20,7 @@
 typedef DWORD(WINAPI* PFN_XInputGetState)(DWORD, XINPUT_STATE*);
 typedef DWORD(WINAPI* PFN_XInputSetState)(DWORD, XINPUT_VIBRATION*);
 typedef DWORD(WINAPI* PFN_XInputGetCapabilities)(DWORD, DWORD, XINPUT_CAPABILITIES*);
+typedef BOOL(WINAPI* PFN_K32GetModuleInformation)(HANDLE, HMODULE, LPVOID, DWORD);
 
 static HINSTANCE g_hModule;
 static HANDLE g_hStop;
@@ -31,6 +32,9 @@ static CRITICAL_SECTION g_csInit;
 
 static DWORD g_blockedMask = 0;
 static int g_enabled = 1;
+static volatile LONG g_bStopping = 0;
+static volatile LONG g_bApiOverrideMask = 0;
+static volatile LONG g_bApiOverrideEnabled = 0;
 
 static bool g_logEnabled = false;
 static char g_iniPath[MAX_PATH];
@@ -45,9 +49,14 @@ static const int MAX_TRACKED_MODULES = 512;
 static HMODULE g_trackedModules[MAX_TRACKED_MODULES];
 static int g_trackedCount = 0;
 
+static bool IsStopping()
+{
+    return InterlockedCompareExchange(&g_bStopping, 0, 0) != 0;
+}
+
 static void Log(const char* fmt, ...)
 {
-    if (!g_logEnabled || g_logPath[0] == '\0')
+    if (IsStopping() || !g_logEnabled || g_logPath[0] == '\0')
         return;
 
     char msg[1024];
@@ -69,13 +78,13 @@ static void Log(const char* fmt, ...)
 
 static bool IsBlockedForIndex(DWORD dwUserIndex)
 {
+    if (dwUserIndex >= XUSER_MAX_COUNT)
+        return false;
+
     bool blocked = false;
-    if (dwUserIndex < 32)
-    {
-        EnterCriticalSection(&g_csMask);
-        blocked = (g_enabled != 0) && ((g_blockedMask & (1u << dwUserIndex)) != 0);
-        LeaveCriticalSection(&g_csMask);
-    }
+    EnterCriticalSection(&g_csMask);
+    blocked = (g_enabled != 0) && ((g_blockedMask & (1u << dwUserIndex)) != 0);
+    LeaveCriticalSection(&g_csMask);
     return blocked;
 }
 
@@ -131,12 +140,16 @@ static void ResolveRealFunctions()
 {
     EnterCriticalSection(&g_csInit);
 
+    // Orden de preferencia: xinput1_4, xinput1_3, xinput9_1_0. Cada funcion se
+    // resuelve solo si la DLL realmente la exporta; xinput9_1_0 no exporta el
+    // ordinal 100 (XInputGetStateEx), asi que nunca se le consulta.
     static const char* dllNames[3] = { "xinput1_4.dll", "xinput1_3.dll", "xinput9_1_0.dll" };
 
     for (int i = 0; i < 3; ++i)
     {
         bool needBasic = !(g_realGetState && g_realSetState && g_realGetCapabilities);
-        bool needEx = !g_realGetStateEx && (i == 0 || i == 1);
+        bool allowEx = (i == 0 || i == 1);
+        bool needEx = allowEx && !g_realGetStateEx;
         if (!needBasic && !needEx)
             break;
 
@@ -182,7 +195,7 @@ static void ResolveRealFunctions()
                 Log("XInput: %s XInputGetCapabilities=%p", dllNames[i], (void*)p);
             }
         }
-        if (!g_realGetStateEx && (i == 0 || i == 1))
+        if (needEx)
         {
             FARPROC p = GetProcAddress(h, (LPCSTR)MAKEINTRESOURCEA(100));
             if (!p)
@@ -196,6 +209,33 @@ static void ResolveRealFunctions()
     }
 
     LeaveCriticalSection(&g_csInit);
+}
+
+static DWORD GetModuleImageSize(HMODULE hMod)
+{
+    static PFN_K32GetModuleInformation pfn = NULL;
+    if (!pfn)
+    {
+        HMODULE k32 = GetModuleHandleA("kernel32.dll");
+        if (k32)
+            pfn = reinterpret_cast<PFN_K32GetModuleInformation>(
+                GetProcAddress(k32, "K32GetModuleInformation"));
+    }
+    if (pfn)
+    {
+        struct
+        {
+            LPVOID lpBaseOfDll;
+            DWORD SizeOfImage;
+            LPVOID EntryPoint;
+        } mi;
+        mi.lpBaseOfDll = NULL;
+        mi.SizeOfImage = 0;
+        mi.EntryPoint = NULL;
+        if (pfn(GetCurrentProcess(), hMod, &mi, sizeof(mi)) && mi.SizeOfImage > 0)
+            return mi.SizeOfImage;
+    }
+    return 0;
 }
 
 static bool PathHasDirPrefix(const char* path, const char* dir)
@@ -234,124 +274,356 @@ static const char* BaseNameOf(const char* path)
     return base;
 }
 
+static bool IsRangeReadable(const void* ptr, size_t size)
+{
+    if (!ptr || size == 0)
+        return false;
+    const BYTE* cur = (const BYTE*)ptr;
+    const BYTE* end = cur + size;
+    if (end < cur)
+        return false;
+    while (cur < end)
+    {
+        MEMORY_BASIC_INFORMATION mbi;
+        if (VirtualQuery(cur, &mbi, sizeof(mbi)) == 0)
+            return false;
+        if (mbi.State != MEM_COMMIT)
+            return false;
+        if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))
+            return false;
+        DWORD prot = mbi.Protect & 0xFF;
+        if (!(prot == PAGE_READONLY || prot == PAGE_READWRITE || prot == PAGE_WRITECOPY ||
+              prot == PAGE_EXECUTE_READ || prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY))
+            return false;
+        const BYTE* regionEnd = (const BYTE*)mbi.BaseAddress + mbi.RegionSize;
+        if (regionEnd <= cur)
+            return false;
+        if (regionEnd >= end)
+            break;
+        cur = regionEnd;
+    }
+    return true;
+}
+
+static bool RvaRangeValid(DWORD rva, size_t size, DWORD imageSize)
+{
+    if (rva == 0 || size == 0)
+        return false;
+    if (rva >= imageSize)
+        return false;
+    if (size > (size_t)(imageSize - rva))
+        return false;
+    return true;
+}
+
+static bool SafePrefix(const BYTE* base, DWORD rva, DWORD imageSize, const char* text, size_t len)
+{
+    if (!RvaRangeValid(rva, len, imageSize))
+        return false;
+    if (!IsRangeReadable(base + rva, len))
+        return false;
+    return memcmp(base + rva, text, len) == 0;
+}
+
+static bool SafeCopyString(const BYTE* base, DWORD rva, DWORD imageSize, char* out, size_t outSize)
+{
+    if (!out || outSize < 2)
+        return false;
+    out[0] = '\0';
+    if (rva == 0 || rva >= imageSize)
+        return false;
+    size_t avail = imageSize - rva;
+    size_t want = (avail < outSize - 1) ? avail : (outSize - 1);
+    if (want == 0)
+        return false;
+    if (!IsRangeReadable(base + rva, want))
+    {
+        for (size_t i = 0; i < want; ++i)
+        {
+            if (!IsRangeReadable(base + rva + i, 1))
+            {
+                out[i] = '\0';
+                return false;
+            }
+            char c = (char)base[rva + i];
+            out[i] = c;
+            if (c == '\0')
+                return true;
+        }
+        out[want] = '\0';
+        return false;
+    }
+    for (size_t i = 0; i < want; ++i)
+    {
+        char c = (char)base[rva + i];
+        out[i] = c;
+        if (c == '\0')
+            return true;
+    }
+    out[want] = '\0';
+    return false;
+}
+
+static bool ImportNameEquals(const BYTE* base, ULONG_PTR addressOfData, DWORD imageSize, const char* expected)
+{
+    if (addressOfData == 0 || addressOfData > 0xFFFFFFFFull)
+        return false;
+    DWORD rva = (DWORD)addressOfData;
+    if (!RvaRangeValid(rva, 2, imageSize))
+        return false;
+    if (!IsRangeReadable(base + rva, 2))
+        return false;
+    size_t len = strlen(expected) + 1;
+    DWORD nameRva = rva + 2;
+    if (!RvaRangeValid(nameRva, len, imageSize))
+        return false;
+    if (!IsRangeReadable(base + nameRva, len))
+        return false;
+    return memcmp(base + nameRva, expected, len) == 0;
+}
+
+static bool PatchIatSlot(IMAGE_THUNK_DATA64* iat, ULONG_PTR hookAddr, const char* hookName,
+                         const char* dllName, const char* path, int* patched)
+{
+    if (iat->u1.Function == hookAddr)
+        return false;
+    DWORD oldProt = 0;
+    if (!VirtualProtect(&iat->u1.Function, sizeof(ULONG_PTR), PAGE_READWRITE, &oldProt))
+        return false;
+    iat->u1.Function = hookAddr;
+    DWORD tmp = 0;
+    VirtualProtect(&iat->u1.Function, sizeof(ULONG_PTR), oldProt, &tmp);
+    ++(*patched);
+    Log("IAT: %s -> %s (%s)", path, hookName, dllName);
+    return true;
+}
+
 static int PatchModule(HMODULE hMod, const char* path)
 {
-    if (!hMod)
-        return 0;
-
-    BYTE* base = (BYTE*)hMod;
-    IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)base;
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE)
-        return 0;
-
-    IMAGE_NT_HEADERS64* nt = (IMAGE_NT_HEADERS64*)(base + dos->e_lfanew);
-    if (nt->Signature != IMAGE_NT_SIGNATURE)
-        return 0;
-    if (nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC)
-        return 0;
-
-    DWORD impRva = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT].VirtualAddress;
-    if (impRva == 0)
-        return 0;
-
-    IMAGE_IMPORT_DESCRIPTOR* desc = (IMAGE_IMPORT_DESCRIPTOR*)(base + impRva);
     int patched = 0;
-
-    for (; desc->Name != 0; ++desc)
+    __try
     {
-        const char* dllName = (const char*)(base + desc->Name);
-        if (_strnicmp(dllName, "xinput", 6) != 0)
-            continue;
-        if (desc->FirstThunk == 0)
-            continue;
+        if (!hMod)
+            return 0;
 
-        IMAGE_THUNK_DATA64* names = desc->OriginalFirstThunk
-            ? (IMAGE_THUNK_DATA64*)(base + desc->OriginalFirstThunk)
-            : (IMAGE_THUNK_DATA64*)(base + desc->FirstThunk);
-        IMAGE_THUNK_DATA64* iat = (IMAGE_THUNK_DATA64*)(base + desc->FirstThunk);
+        BYTE* base = (BYTE*)hMod;
+        if (!IsRangeReadable(base, sizeof(IMAGE_DOS_HEADER)))
+            return 0;
 
-        for (DWORD i = 0; names[i].u1.AddressOfData != 0; ++i)
+        IMAGE_DOS_HEADER* dos = (IMAGE_DOS_HEADER*)base;
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE)
+            return 0;
+
+        LONG e_lfanew = dos->e_lfanew;
+        if (e_lfanew < (LONG)sizeof(IMAGE_DOS_HEADER) || e_lfanew > 0x10000000)
+            return 0;
+        if (!IsRangeReadable(base + e_lfanew, sizeof(IMAGE_NT_HEADERS64)))
+            return 0;
+
+        IMAGE_NT_HEADERS64* nt = (IMAGE_NT_HEADERS64*)(base + e_lfanew);
+        if (nt->Signature != IMAGE_NT_SIGNATURE)
+            return 0;
+        if (nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+            return 0;
+
+        DWORD sizeOfImage = GetModuleImageSize(hMod);
+        if (sizeOfImage == 0)
         {
-            ULONG_PTR hookAddr = 0;
-            const char* hookName = NULL;
+            sizeOfImage = nt->OptionalHeader.SizeOfImage;
+            if (sizeOfImage == 0 || sizeOfImage > 0x40000000u)
+                return 0;
+            MEMORY_BASIC_INFORMATION mbi;
+            if (VirtualQuery(base + sizeOfImage - 1, &mbi, sizeof(mbi)) == 0)
+                return 0;
+            if (mbi.AllocationBase != base)
+                return 0;
+        }
+        if (sizeOfImage < sizeof(IMAGE_DOS_HEADER) || sizeOfImage > 0x40000000u)
+            return 0;
 
-            if (IMAGE_SNAP_BY_ORDINAL64(names[i].u1.Ordinal))
+        if (nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_IMPORT)
+            return 0;
+
+        IMAGE_DATA_DIRECTORY impDir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+        if (impDir.VirtualAddress == 0 || impDir.Size == 0)
+            return 0;
+        if (!RvaRangeValid(impDir.VirtualAddress, impDir.Size, sizeOfImage))
+            return 0;
+        if (impDir.Size < sizeof(IMAGE_IMPORT_DESCRIPTOR))
+            return 0;
+
+        DWORD maxDescs = impDir.Size / (DWORD)sizeof(IMAGE_IMPORT_DESCRIPTOR);
+        if (maxDescs > 4096)
+            maxDescs = 4096;
+
+        for (DWORD di = 0; di < maxDescs; ++di)
+        {
+            DWORD descRva = impDir.VirtualAddress + di * (DWORD)sizeof(IMAGE_IMPORT_DESCRIPTOR);
+            if (!RvaRangeValid(descRva, sizeof(IMAGE_IMPORT_DESCRIPTOR), sizeOfImage))
+                break;
+            IMAGE_IMPORT_DESCRIPTOR* d = (IMAGE_IMPORT_DESCRIPTOR*)(base + descRva);
+            if (!IsRangeReadable(d, sizeof(*d)))
+                break;
+            if (d->Name == 0)
+                break;
+
+            if (!SafePrefix(base, d->Name, sizeOfImage, "xinput", 6))
+                continue;
+            char dllNameBuf[64];
+            if (!SafeCopyString(base, d->Name, sizeOfImage, dllNameBuf, sizeof(dllNameBuf)))
+                continue;
+            if (d->FirstThunk == 0)
+                continue;
+            if (!RvaRangeValid(d->FirstThunk, sizeof(IMAGE_THUNK_DATA64), sizeOfImage))
+                continue;
+
+            const char* dllName = dllNameBuf;
+
+            if (d->OriginalFirstThunk != 0)
             {
-                WORD ord = (WORD)IMAGE_ORDINAL64(names[i].u1.Ordinal);
-                if (ord == 100)
+                if (!RvaRangeValid(d->OriginalFirstThunk, sizeof(IMAGE_THUNK_DATA64), sizeOfImage))
+                    continue;
+
+                for (DWORD i = 0; i < 4096; ++i)
                 {
-                    hookAddr = (ULONG_PTR)&HookGetStateEx;
-                    hookName = "XInputGetStateEx(ordinal 100)";
-                }
-                else if (ord == 2)
-                {
-                    hookAddr = (ULONG_PTR)&HookGetState;
-                    hookName = "XInputGetState(ordinal 2)";
-                }
-                else if (ord == 3)
-                {
-                    hookAddr = (ULONG_PTR)&HookSetState;
-                    hookName = "XInputSetState(ordinal 3)";
-                }
-                else if (ord == 4)
-                {
-                    hookAddr = (ULONG_PTR)&HookGetCapabilities;
-                    hookName = "XInputGetCapabilities(ordinal 4)";
+                    DWORD64 origEntryRva = (DWORD64)d->OriginalFirstThunk + (DWORD64)i * sizeof(IMAGE_THUNK_DATA64);
+                    DWORD64 iatEntryRva = (DWORD64)d->FirstThunk + (DWORD64)i * sizeof(IMAGE_THUNK_DATA64);
+                    if (origEntryRva > 0xFFFFFFFFull || iatEntryRva > 0xFFFFFFFFull)
+                        break;
+                    if (!RvaRangeValid((DWORD)origEntryRva, sizeof(IMAGE_THUNK_DATA64), sizeOfImage))
+                        break;
+                    if (!RvaRangeValid((DWORD)iatEntryRva, sizeof(IMAGE_THUNK_DATA64), sizeOfImage))
+                        break;
+
+                    IMAGE_THUNK_DATA64* orig = (IMAGE_THUNK_DATA64*)(base + (DWORD)origEntryRva);
+                    IMAGE_THUNK_DATA64* iat = (IMAGE_THUNK_DATA64*)(base + (DWORD)iatEntryRva);
+                    if (!IsRangeReadable(orig, sizeof(*orig)) || !IsRangeReadable(iat, sizeof(*iat)))
+                        break;
+                    if (orig->u1.AddressOfData == 0)
+                        break;
+
+                    ULONG_PTR hookAddr = 0;
+                    const char* hookName = NULL;
+
+                    if (IMAGE_SNAP_BY_ORDINAL64(orig->u1.Ordinal))
+                    {
+                        WORD ord = (WORD)IMAGE_ORDINAL64(orig->u1.Ordinal);
+                        if (ord == 100)
+                        {
+                            hookAddr = (ULONG_PTR)&HookGetStateEx;
+                            hookName = "XInputGetStateEx(ordinal 100)";
+                        }
+                        else if (ord == 2)
+                        {
+                            hookAddr = (ULONG_PTR)&HookGetState;
+                            hookName = "XInputGetState(ordinal 2)";
+                        }
+                        else if (ord == 3)
+                        {
+                            hookAddr = (ULONG_PTR)&HookSetState;
+                            hookName = "XInputSetState(ordinal 3)";
+                        }
+                        else if (ord == 4)
+                        {
+                            hookAddr = (ULONG_PTR)&HookGetCapabilities;
+                            hookName = "XInputGetCapabilities(ordinal 4)";
+                        }
+                    }
+                    else
+                    {
+                        if (ImportNameEquals(base, orig->u1.AddressOfData, sizeOfImage, "XInputGetState"))
+                        {
+                            hookAddr = (ULONG_PTR)&HookGetState;
+                            hookName = "XInputGetState";
+                        }
+                        else if (ImportNameEquals(base, orig->u1.AddressOfData, sizeOfImage, "XInputGetStateEx"))
+                        {
+                            hookAddr = (ULONG_PTR)&HookGetStateEx;
+                            hookName = "XInputGetStateEx";
+                        }
+                        else if (ImportNameEquals(base, orig->u1.AddressOfData, sizeOfImage, "XInputSetState"))
+                        {
+                            hookAddr = (ULONG_PTR)&HookSetState;
+                            hookName = "XInputSetState";
+                        }
+                        else if (ImportNameEquals(base, orig->u1.AddressOfData, sizeOfImage, "XInputGetCapabilities"))
+                        {
+                            hookAddr = (ULONG_PTR)&HookGetCapabilities;
+                            hookName = "XInputGetCapabilities";
+                        }
+                    }
+
+                    if (hookAddr == 0)
+                        continue;
+
+                    if (hookAddr == (ULONG_PTR)&HookGetState && !g_realGetState)
+                        continue;
+                    if (hookAddr == (ULONG_PTR)&HookGetStateEx && !g_realGetStateEx)
+                        continue;
+                    if (hookAddr == (ULONG_PTR)&HookSetState && !g_realSetState)
+                        continue;
+                    if (hookAddr == (ULONG_PTR)&HookGetCapabilities && !g_realGetCapabilities)
+                        continue;
+
+                    PatchIatSlot(iat, hookAddr, hookName, dllName, path, &patched);
                 }
             }
             else
             {
-                IMAGE_IMPORT_BY_NAME* ibn = (IMAGE_IMPORT_BY_NAME*)(base + names[i].u1.AddressOfData);
-                const char* name = (const char*)ibn->Name;
-                if (strcmp(name, "XInputGetState") == 0)
+                // OriginalFirstThunk == 0: FirstThunk ya contiene direcciones
+                // resueltas, NO RVAs a IMAGE_IMPORT_BY_NAME. Comparar contra las
+                // direcciones reales de XInput y saltar si no coinciden.
+                for (DWORD i = 0; i < 4096; ++i)
                 {
-                    hookAddr = (ULONG_PTR)&HookGetState;
-                    hookName = "XInputGetState";
-                }
-                else if (strcmp(name, "XInputGetStateEx") == 0)
-                {
-                    hookAddr = (ULONG_PTR)&HookGetStateEx;
-                    hookName = "XInputGetStateEx";
-                }
-                else if (strcmp(name, "XInputSetState") == 0)
-                {
-                    hookAddr = (ULONG_PTR)&HookSetState;
-                    hookName = "XInputSetState";
-                }
-                else if (strcmp(name, "XInputGetCapabilities") == 0)
-                {
-                    hookAddr = (ULONG_PTR)&HookGetCapabilities;
-                    hookName = "XInputGetCapabilities";
-                }
-            }
+                    DWORD64 iatEntryRva = (DWORD64)d->FirstThunk + (DWORD64)i * sizeof(IMAGE_THUNK_DATA64);
+                    if (iatEntryRva > 0xFFFFFFFFull)
+                        break;
+                    if (!RvaRangeValid((DWORD)iatEntryRva, sizeof(IMAGE_THUNK_DATA64), sizeOfImage))
+                        break;
 
-            if (hookAddr == 0)
-                continue;
+                    IMAGE_THUNK_DATA64* iat = (IMAGE_THUNK_DATA64*)(base + (DWORD)iatEntryRva);
+                    if (!IsRangeReadable(iat, sizeof(*iat)))
+                        break;
+                    ULONG_PTR fn = iat->u1.Function;
+                    if (fn == 0)
+                        break;
 
-            if (hookAddr == (ULONG_PTR)&HookGetState && !g_realGetState)
-                continue;
-            if (hookAddr == (ULONG_PTR)&HookGetStateEx && !g_realGetStateEx)
-                continue;
-            if (hookAddr == (ULONG_PTR)&HookSetState && !g_realSetState)
-                continue;
-            if (hookAddr == (ULONG_PTR)&HookGetCapabilities && !g_realGetCapabilities)
-                continue;
+                    ULONG_PTR hookAddr = 0;
+                    const char* hookName = NULL;
+                    if (g_realGetState && fn == (ULONG_PTR)g_realGetState)
+                    {
+                        hookAddr = (ULONG_PTR)&HookGetState;
+                        hookName = "XInputGetState";
+                    }
+                    else if (g_realGetStateEx && fn == (ULONG_PTR)g_realGetStateEx)
+                    {
+                        hookAddr = (ULONG_PTR)&HookGetStateEx;
+                        hookName = "XInputGetStateEx";
+                    }
+                    else if (g_realSetState && fn == (ULONG_PTR)g_realSetState)
+                    {
+                        hookAddr = (ULONG_PTR)&HookSetState;
+                        hookName = "XInputSetState";
+                    }
+                    else if (g_realGetCapabilities && fn == (ULONG_PTR)g_realGetCapabilities)
+                    {
+                        hookAddr = (ULONG_PTR)&HookGetCapabilities;
+                        hookName = "XInputGetCapabilities";
+                    }
 
-            if (iat[i].u1.Function == hookAddr)
-                continue;
+                    if (hookAddr == 0)
+                        continue;
 
-            DWORD oldProt = 0;
-            if (VirtualProtect(&iat[i].u1.Function, sizeof(ULONG_PTR), PAGE_READWRITE, &oldProt))
-            {
-                iat[i].u1.Function = hookAddr;
-                DWORD tmp = 0;
-                VirtualProtect(&iat[i].u1.Function, sizeof(ULONG_PTR), oldProt, &tmp);
-                ++patched;
-                Log("IAT: %s -> %s (%s)", path, hookName, dllName);
+                    PatchIatSlot(iat, hookAddr, hookName, dllName, path, &patched);
+                }
             }
         }
     }
-
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        Log("PatchModule: excepcion al inspeccionar modulo 0x%p", (void*)hMod);
+        return 0;
+    }
     return patched;
 }
 
@@ -371,57 +643,59 @@ static void TrackModule(HMODULE h)
         g_trackedModules[g_trackedCount++] = h;
 }
 
-static void ProcessModule(HMODULE h, const char* path)
+static void ProcessModule(HMODULE h)
 {
-    if (!h)
+    if (!h || IsStopping())
         return;
 
-    EnterCriticalSection(&g_csMods);
-    bool tracked = IsModuleTracked(h);
-    LeaveCriticalSection(&g_csMods);
-    if (tracked)
+    // Tomar una referencia temporal al modulo por direccion para evitar que se
+    // descargue mientras se inspecciona/parchea su IAT. Se suelta al terminar.
+    HMODULE pinned = NULL;
+    if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCSTR)h, &pinned) || !pinned)
         return;
 
     char fullPath[MAX_PATH];
     fullPath[0] = '\0';
-    if (!path || path[0] == '\0')
-    {
-        if (GetModuleFileNameA(h, fullPath, MAX_PATH) == 0)
-            fullPath[0] = '\0';
-        path = fullPath;
-    }
+    if (GetModuleFileNameA(pinned, fullPath, MAX_PATH) == 0)
+        fullPath[0] = '\0';
 
     bool skip = false;
-    if (h == g_hModule)
+    if (pinned == g_hModule)
         skip = true;
-    if (!skip && path[0] != '\0' && IsSystemPath(path))
+    if (!skip && fullPath[0] != '\0' && IsSystemPath(fullPath))
         skip = true;
-    if (!skip && path[0] != '\0')
+    if (!skip && fullPath[0] != '\0')
     {
-        const char* baseName = BaseNameOf(path);
+        const char* baseName = BaseNameOf(fullPath);
         if (_stricmp(baseName, "xinputblock.asi") == 0 ||
-            _stricmp(baseName, "OfflineCoopMod.asi") == 0)
+            _stricmp(baseName, "OfflineCoopMod.asi") == 0 ||
+            _stricmp(baseName, "SplitScreen.asi") == 0)
             skip = true;
     }
 
-    if (!skip && path[0] != '\0')
+    if (!skip && fullPath[0] != '\0')
     {
-        int n = PatchModule(h, path);
+        int n = PatchModule(pinned, fullPath);
         if (n > 0)
-            Log("Modulo parcheado: %s (%d entradas)", path, n);
+            Log("Modulo parcheado: %s (%d entradas)", fullPath, n);
     }
 
     EnterCriticalSection(&g_csMods);
-    if (!IsModuleTracked(h))
-        TrackModule(h);
+    if (!IsModuleTracked(pinned))
+        TrackModule(pinned);
     LeaveCriticalSection(&g_csMods);
+
+    FreeLibrary(pinned);
 }
 
 static void ScanModules()
 {
+    if (IsStopping())
+        return;
+
     HMODULE mainMod = GetModuleHandleA(NULL);
     if (mainMod)
-        ProcessModule(mainMod, NULL);
+        ProcessModule(mainMod);
 
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, GetCurrentProcessId());
     if (snap == INVALID_HANDLE_VALUE)
@@ -433,7 +707,9 @@ static void ScanModules()
     {
         do
         {
-            ProcessModule(me.hModule, me.szExePath);
+            if (IsStopping())
+                break;
+            ProcessModule(me.hModule);
         } while (Module32Next(snap, &me));
     }
     CloseHandle(snap);
@@ -478,53 +754,84 @@ static void LoadConfig()
     Log("INI: %s", g_iniPath);
 
     int idx = GetPrivateProfileIntA("Mando", "IndiceMandoJ2", 1, g_iniPath);
-    int originalIdx = idx;
-    if (idx < 0)
-        idx = 0;
-    else if (idx > 3)
-        idx = 3;
-    if (idx != originalIdx)
-        Log("Aviso: IndiceMandoJ2=%d fuera de rango 0..3; se usa %d", originalIdx, idx);
-    if (idx == 0)
-        Log("ADVERTENCIA: IndiceMandoJ2=0 bloquea el primer mando (J1); revisa scripts\\OfflineCoop.ini");
-
     int bloquear = GetPrivateProfileIntA("Mando", "BloquearMandoEnJuego", 1, g_iniPath);
-    DWORD mask = (bloquear != 0) ? (1u << idx) : 0u;
 
+    DWORD configMask = 0;
+    if (idx < 1 || idx > 3)
+    {
+        Log("ADVERTENCIA: IndiceMandoJ2=%d fuera de rango valido (1..3); no se bloquea ningun mando", idx);
+    }
+    else if (bloquear != 0)
+    {
+        configMask = 1u << idx;
+    }
+
+    DWORD effectiveMask = 0;
+    int effectiveEnabled = 0;
     EnterCriticalSection(&g_csMask);
-    g_blockedMask = mask;
-    g_enabled = 1;
+    if (InterlockedCompareExchange(&g_bApiOverrideMask, 0, 0) == 0)
+        g_blockedMask = configMask;
+    if (InterlockedCompareExchange(&g_bApiOverrideEnabled, 0, 0) == 0)
+        g_enabled = 1;
+    effectiveMask = g_blockedMask;
+    effectiveEnabled = g_enabled;
     LeaveCriticalSection(&g_csMask);
 
-    Log("Config: IndiceMandoJ2=%d BloquearMandoEnJuego=%d mascara=0x%08lX LogActivo=%d",
-        idx, bloquear != 0 ? 1 : 0, (unsigned long)mask, g_logEnabled ? 1 : 0);
+    Log("Config: IndiceMandoJ2=%d BloquearMandoEnJuego=%d mascaraConfig=0x%08lX mascaraEfectiva=0x%08lX habilitado=%d LogActivo=%d",
+        idx, bloquear != 0 ? 1 : 0, (unsigned long)configMask, (unsigned long)effectiveMask,
+        effectiveEnabled, g_logEnabled ? 1 : 0);
 }
 
 static DWORD WINAPI WorkerThread(LPVOID)
 {
     LoadConfig();
-    ResolveRealFunctions();
+    if (IsStopping())
+        return 0;
 
-    const int MAX_SCANS = 40;
+    ResolveRealFunctions();
+    if (IsStopping())
+        return 0;
+
     int scans = 0;
-    for (int i = 0; i < MAX_SCANS; ++i)
+    while (!IsStopping())
     {
-        if (WaitForSingleObject(g_hStop, 0) == WAIT_OBJECT_0)
-            break;
         ScanModules();
         ++scans;
-        if (i + 1 >= MAX_SCANS)
+        if (IsStopping())
             break;
-        if (WaitForSingleObject(g_hStop, 250) == WAIT_OBJECT_0)
+
+        // Arranque: pasadas rapidas para capturar modulos tempranos; luego
+        // frecuencia baja indefinida hasta que se senalice la parada.
+        DWORD waitMs = (scans <= 20) ? 250u : 3000u;
+        if (WaitForSingleObject(g_hStop, waitMs) == WAIT_OBJECT_0)
             break;
     }
 
-    Log("Re-escaneo finalizado (%d pasadas)", scans);
+    if (!IsStopping())
+        Log("Hilo de escaneo detenido (%d pasadas)", scans);
     return 0;
 }
 
 // ---------------------------------------------------------------------------
 // API exportada para OfflineCoop.dll (fase 3)
+//
+// Convencion: extern "C" __cdecl. En x64 __cdecl y __stdcall son equivalentes;
+// los nombres quedan sin decorar y son aptos para P/Invoke de C# usando
+// CallingConvention.Cdecl (o Winapi, indistinto en x64).
+//
+// Codigos de retorno: DWORD estilo Win32 (ERROR_SUCCESS=0,
+// ERROR_INVALID_PARAMETER=87, ERROR_DEVICE_NOT_CONNECTED=1167).
+//
+// - OfflineCoop_GetApiVersion(): devuelve 1.
+// - OfflineCoop_GetRawXInputState(userIndex, pState): lee el mando real
+//   saltandose el bloqueo y devuelve el codigo de XInputGetState. Si
+//   userIndex >= XUSER_MAX_COUNT (4) devuelve ERROR_DEVICE_NOT_CONNECTED sin
+//   llamar a XInput; si pState es NULL devuelve ERROR_INVALID_PARAMETER.
+// - OfflineCoop_SetBlockedMask(mask): enmascara la entrada con 0x0F (solo
+//   indices 0..3) y devuelve la mascara nueva efectiva.
+// - OfflineCoop_GetBlockedMask(): devuelve la mascara efectiva actual (0..0x0F).
+// - OfflineCoop_SetEnabled(enabled): activa/desactiva el bloqueo y devuelve el
+//   estado nuevo (1 activo, 0 desactivado).
 // ---------------------------------------------------------------------------
 
 extern "C" __declspec(dllexport) DWORD OfflineCoop_GetApiVersion()
@@ -536,6 +843,8 @@ extern "C" __declspec(dllexport) DWORD OfflineCoop_GetRawXInputState(DWORD userI
 {
     if (!pState)
         return ERROR_INVALID_PARAMETER;
+    if (userIndex >= XUSER_MAX_COUNT)
+        return ERROR_DEVICE_NOT_CONNECTED;
     if (!g_realGetState)
         ResolveRealFunctions();
     if (!g_realGetState)
@@ -546,11 +855,13 @@ extern "C" __declspec(dllexport) DWORD OfflineCoop_GetRawXInputState(DWORD userI
 
 extern "C" __declspec(dllexport) DWORD OfflineCoop_SetBlockedMask(DWORD mask)
 {
+    DWORD effective = mask & 0x0Fu;
     EnterCriticalSection(&g_csMask);
-    g_blockedMask = mask;
+    g_blockedMask = effective;
+    InterlockedExchange(&g_bApiOverrideMask, 1);
     LeaveCriticalSection(&g_csMask);
-    Log("OfflineCoop_SetBlockedMask(0x%08lX)", (unsigned long)mask);
-    return mask;
+    Log("OfflineCoop_SetBlockedMask(0x%08lX) -> 0x%08lX", (unsigned long)mask, (unsigned long)effective);
+    return effective;
 }
 
 extern "C" __declspec(dllexport) DWORD OfflineCoop_GetBlockedMask()
@@ -566,6 +877,7 @@ extern "C" __declspec(dllexport) int OfflineCoop_SetEnabled(int enabled)
     int value = enabled ? 1 : 0;
     EnterCriticalSection(&g_csMask);
     g_enabled = value;
+    InterlockedExchange(&g_bApiOverrideEnabled, 1);
     LeaveCriticalSection(&g_csMask);
     Log("OfflineCoop_SetEnabled(%d)", value);
     return value;
@@ -582,28 +894,35 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpReserved)
         InitializeCriticalSection(&g_csMods);
         InitializeCriticalSection(&g_csLog);
         InitializeCriticalSection(&g_csInit);
+
         g_hStop = CreateEventA(NULL, TRUE, FALSE, NULL);
+        if (!g_hStop)
+        {
+            EnterCriticalSection(&g_csMask);
+            g_blockedMask = 0;
+            g_enabled = 0;
+            LeaveCriticalSection(&g_csMask);
+            break;
+        }
         g_hThread = CreateThread(NULL, 0, WorkerThread, NULL, 0, NULL);
+        if (!g_hThread)
+        {
+            EnterCriticalSection(&g_csMask);
+            g_blockedMask = 0;
+            g_enabled = 0;
+            LeaveCriticalSection(&g_csMask);
+            CloseHandle(g_hStop);
+            g_hStop = NULL;
+        }
         break;
 
     case DLL_PROCESS_DETACH:
+        // Bajo loader lock no se hace wait, ni I/O, ni DeleteCriticalSection.
+        // Solo se senaliza la parada al worker; si el proceso esta terminando
+        // (lpReserved != NULL) no se libera ningun recurso.
+        InterlockedExchange(&g_bStopping, 1);
         if (g_hStop)
             SetEvent(g_hStop);
-        if (lpReserved == NULL && g_hThread)
-        {
-            WaitForSingleObject(g_hThread, 3000);
-            CloseHandle(g_hThread);
-            g_hThread = NULL;
-            if (g_hStop)
-            {
-                CloseHandle(g_hStop);
-                g_hStop = NULL;
-            }
-            DeleteCriticalSection(&g_csMask);
-            DeleteCriticalSection(&g_csMods);
-            DeleteCriticalSection(&g_csLog);
-            DeleteCriticalSection(&g_csInit);
-        }
         break;
     }
     return TRUE;
