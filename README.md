@@ -49,6 +49,12 @@ Ademas, para ejecutar el build: **Visual Studio 2019/2022** con herramientas C++
 (`vswhere.exe` + `vcvars64.bat`), **PowerShell 5.1** y **dotnet SDK / MSBuild** capaz de
 compilar `net48`.
 
+> **Requisito `net48`:** para compilar `src\OfflineCoop\OfflineCoop.csproj` hace falta el
+> **targeting pack de .NET Framework 4.8** (referencia `net48`). Si `dotnet build` falla
+> indicando que faltan las referencias de `net48`, instala el targeting pack (por ejemplo,
+> el componente ".NET Framework 4.8 targeting pack" en Visual Studio Installer o el
+> paquete `Microsoft.NETFramework.ReferenceAssemblies.net48`).
+
 ---
 
 ## Como ejecutar `build-tools\build.ps1`

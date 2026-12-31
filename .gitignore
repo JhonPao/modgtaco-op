@@ -8,3 +8,7 @@ obj/
 build/
 dist/
 .vs/
+lib/ScriptHookVDotNet3.dll
+NativeUI.dll
+scripts/NativeUI.dll
+lib/NativeUI.dll

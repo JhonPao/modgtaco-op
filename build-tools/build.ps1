@@ -11,6 +11,10 @@ $BuildDir = Join-Path $Root 'build'
 $DistDir  = Join-Path $Root 'dist'
 $DistScripts = Join-Path $DistDir 'scripts'
 
+# Limpiar artefactos obsoletos antes de recrear directorios
+if (Test-Path $BuildDir) { Remove-Item -Recurse -Force $BuildDir }
+if (Test-Path $DistDir)  { Remove-Item -Recurse -Force $DistDir }
+
 New-Item -ItemType Directory -Force -Path $BuildDir, $DistDir, $DistScripts | Out-Null
 
 function Write-Step($msg) { Write-Host "==> $msg" -ForegroundColor Cyan }
@@ -91,15 +95,15 @@ if (Test-Path $xinputDir) {
 if ($xinputSources.Count -gt 0) {
     Write-Step 'Compilando xinputblock'
     $xinputOut = Join-Path $DistDir 'xinputblock.asi'
-    $xinputArgs = @('/nologo', '/LD', '/O2', '/EHsc', '/D_CRT_SECURE_NO_WARNINGS')
-    $xinputArgs += "/Fo$BuildDir\"
-    $xinputArgs += "/Fd$(Join-Path $BuildDir 'xinputblock.pdb')"
-    foreach ($s in $xinputSources) { $xinputArgs += $s.FullName }
-    $xinputArgs += "/Fe$xinputOut"
-    $xinputArgs += '/link'
-    $xinputArgs += "/IMPLIB:$(Join-Path $BuildDir 'xinputblock.lib')"
-    $xinputArgs += 'user32.lib'
-    & cl.exe @xinputArgs
+    $xinputPdb = Join-Path $BuildDir 'xinputblock.pdb'
+    $xinputImplib = Join-Path $BuildDir 'xinputblock.lib'
+    $xinputSourcePaths = @($xinputSources | ForEach-Object { $_.FullName })
+    & cl.exe /nologo /LD /O2 /EHsc /D_CRT_SECURE_NO_WARNINGS `
+        /Fo"$BuildDir\\" /Fd"$xinputPdb" `
+        $xinputSourcePaths `
+        /Fe"$xinputOut" `
+        /link /IMPLIB:"$xinputImplib" `
+        user32.lib
     if ($LASTEXITCODE -ne 0) { throw "Fallo la compilacion de xinputblock (codigo $LASTEXITCODE)." }
     Write-Host "    OK: $xinputOut"
 } else {
