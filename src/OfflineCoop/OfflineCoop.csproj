@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net48</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <AssemblyName>OfflineCoop</AssemblyName>
+    <RootNamespace>OfflineCoop</RootNamespace>
+    <EnableDefaultCompileItems>true</EnableDefaultCompileItems>
+    <LangVersion>latest</LangVersion>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="LemonUI.SHVDN3">
+      <HintPath>..\..\lib\LemonUI.SHVDN3.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="ScriptHookVDotNet3" Condition="Exists('..\..\lib\ScriptHookVDotNet3.dll')">
+      <HintPath>..\..\lib\ScriptHookVDotNet3.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="System.Windows.Forms" />
+    <Reference Include="Microsoft.CSharp" />
+  </ItemGroup>
+
+  <Target Name="CheckScriptHookVDotNet3" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="!Exists('..\..\lib\ScriptHookVDotNet3.dll')"
+           Text="Falta lib\ScriptHookVDotNet3.dll. Copia ScriptHookVDotNet3.dll en la carpeta lib\ antes de compilar OfflineCoop." />
+  </Target>
+
+</Project>
