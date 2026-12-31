@@ -1,5 +1,5 @@
 #requires -Version 5.1
-# build.ps1 - Compila SplitScreen.asi (C++) y OfflineCoop.dll (C#) en dist\
+# build.ps1 - Compila OfflineCoopMod.asi (C++) y OfflineCoop.dll (C#) en dist\
 # Compatible con PowerShell 5.1.
 
 $ErrorActionPreference = 'Stop'
@@ -58,28 +58,28 @@ if (-not (Get-Command cl.exe -ErrorAction SilentlyContinue)) {
 }
 
 # ---------------------------------------------------------------------------
-# 2) Compilar src/OfflineCoopMod/SplitScreen.cpp -> dist/SplitScreen.asi
+# 2) Compilar src/OfflineCoopMod/OfflineCoopMod.cpp -> dist/OfflineCoopMod.asi
 # ---------------------------------------------------------------------------
-Write-Step 'Compilando SplitScreen.asi'
+Write-Step 'Compilando OfflineCoopMod.asi'
 
-$splitSrc = Join-Path $Root 'src\OfflineCoopMod\SplitScreen.cpp'
-if (-not (Test-Path $splitSrc)) {
-    throw "No se encontro el origen '$splitSrc'."
+$modSrc = Join-Path $Root 'src\OfflineCoopMod\OfflineCoopMod.cpp'
+if (-not (Test-Path $modSrc)) {
+    throw "No se encontro el origen '$modSrc'."
 }
 
-$objFile    = Join-Path $BuildDir 'SplitScreen.obj'
-$pdbFile    = Join-Path $BuildDir 'SplitScreen.pdb'
-$implibFile = Join-Path $BuildDir 'SplitScreen.lib'
-$asiOut     = Join-Path $DistDir  'SplitScreen.asi'
+$objFile    = Join-Path $BuildDir 'OfflineCoopMod.obj'
+$pdbFile    = Join-Path $BuildDir 'OfflineCoopMod.pdb'
+$implibFile = Join-Path $BuildDir 'OfflineCoopMod.lib'
+$asiOut     = Join-Path $DistDir  'OfflineCoopMod.asi'
 
 & cl.exe /nologo /LD /O2 /EHsc /D_CRT_SECURE_NO_WARNINGS `
     /Fo"$objFile" /Fd"$pdbFile" `
-    "$splitSrc" `
+    "$modSrc" `
     /Fe"$asiOut" `
     /link /IMPLIB:"$implibFile" `
     d3d12.lib dxgi.lib d3dcompiler.lib user32.lib
 
-if ($LASTEXITCODE -ne 0) { throw "Fallo la compilacion de SplitScreen.cpp (codigo $LASTEXITCODE)." }
+if ($LASTEXITCODE -ne 0) { throw "Fallo la compilacion de OfflineCoopMod.cpp (codigo $LASTEXITCODE)." }
 if (-not (Test-Path $asiOut)) { throw "No se genero '$asiOut'." }
 Write-Host "    OK: $asiOut"
 
