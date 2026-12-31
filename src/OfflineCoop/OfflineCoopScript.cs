@@ -67,7 +67,7 @@ namespace OfflineCoop
 
             if (e.KeyCode == _config.TeclaSincronia)
             {
-                _config.Sincronia = (_config.Sincronia + 1) % 4;
+                _config.Sincronia = (_config.Sincronia + 1) % 8;
                 MostrarAviso("Sincronia: " + _config.Sincronia);
                 return;
             }
@@ -107,7 +107,9 @@ namespace OfflineCoop
             if (_jugador2.Existe)
             {
                 _jugador2.Actualizar(_mando, Game.GameTime);
-                _menu.DibujarHud(_jugador2, _mando, _camara, _armas, Game.GameTime);
+                Ped ped = _jugador2.Ped;
+                if (ped != null && ped.Exists())
+                    _menu.DibujarHud(_jugador2, _mando, _camara, _armas, Game.GameTime);
             }
         }
 

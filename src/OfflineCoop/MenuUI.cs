@@ -47,7 +47,7 @@ namespace OfflineCoop
             _camara = camara;
             _mostrarAviso = mostrarAviso;
 
-            _menu = new NativeMenu("Offline Coop", "Fase 3C");
+            _menu = new NativeMenu("Offline Coop", "Cooperativo local");
             _menu.Visible = false;
             _menu.MouseBehavior = MenuMouseBehavior.Disabled;
             _menu.ItemCount = CountVisibility.Auto;
@@ -96,9 +96,9 @@ namespace OfflineCoop
             _itemBloquear.CheckboxChanged += AlCambiarBloqueo;
             _menu.Add(_itemBloquear);
 
-            string[] zonas = new string[9];
+            string[] zonas = new string[19];
             for (int i = 0; i < zonas.Length; i++)
-                zonas[i] = (0.10f + i * 0.05f).ToString("0.00", CultureInfo.InvariantCulture);
+                zonas[i] = (0.05f + i * 0.05f).ToString("0.00", CultureInfo.InvariantCulture);
 
             _itemZonaMuerta = new NativeListItem<string>("Zona muerta", "Zona muerta", zonas);
             _itemZonaMuerta.ItemChanged += AlCambiarZonaMuerta;
@@ -160,18 +160,18 @@ namespace OfflineCoop
             if (turnoJ2)
                 Function.Call(Hash.HIDE_HUD_AND_RADAR_THIS_FRAME);
 
-            bool vista1 = !turnoJ2;
-            bool vista2 = turnoJ2;
+            bool vista1 = dividido && camara.Turno == 0;
+            bool vista2 = dividido ? camara.Turno == 1 : camara != null && camara.VistaJ2Activa;
 
             if (_config.MostrarMira)
             {
                 if (vista1 && Game.Player.IsAiming)
                     DibujarMira();
 
-                if (vista2 && j2 != null && j2.Existe && mando != null && armas != null)
+                if (vista2 && j2 != null && mando != null && armas != null && armas.TotalArmas > 0)
                 {
                     Ped ped = j2.Ped;
-                    if (ped != null && armas.ArmaActualHash != DesarmadoHash && !ped.IsInVehicle())
+                    if (ped != null && ped.Exists() && armas.ArmaActualHash != DesarmadoHash && !ped.IsInVehicle())
                     {
                         NativeBridge.XInputGamepad pad = mando.EstadoActual.Gamepad;
                         if (pad.LeftTrigger > 60 || pad.RightTrigger > 60)
@@ -180,7 +180,7 @@ namespace OfflineCoop
                 }
             }
 
-            if (_config.MostrarSelectorArmas && !vista1 && armas != null && gameTimeMs < armas.SelectorVisibleHastaMs)
+            if (_config.MostrarSelectorArmas && vista2 && armas != null && armas.TotalArmas > 0 && gameTimeMs < armas.SelectorVisibleHastaMs)
                 DibujarSelectorArmas(armas);
         }
 
@@ -259,9 +259,9 @@ namespace OfflineCoop
 
         private static int IndiceZonaMuerta(float zona)
         {
-            int indice = (int)Math.Round((zona - 0.10f) / 0.05f);
+            int indice = (int)Math.Round((zona - 0.05f) / 0.05f);
             if (indice < 0) indice = 0;
-            if (indice > 8) indice = 8;
+            if (indice > 18) indice = 18;
             return indice;
         }
 
@@ -308,6 +308,8 @@ namespace OfflineCoop
                 if (!ok)
                     break;
             }
+
+            _config.ModoInicial = _camara.Modo;
 
             if (!string.IsNullOrEmpty(mensaje))
                 Avisar(mensaje);
