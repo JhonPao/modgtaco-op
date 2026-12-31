@@ -71,13 +71,11 @@ namespace OfflineCoop
                     continue;
 
                 int municion = Municion(j1, valor);
-                if (ArmaTieneMunicion(j1, valor))
-                {
-                    if (!j2.Weapons.HasWeapon((WeaponHash)valor))
-                        j2.Weapons.Give((WeaponHash)valor, municion, false, false);
-                    else
-                        j2.Weapons[(WeaponHash)valor].Ammo = municion;
-                }
+                if (!j2.Weapons.HasWeapon((WeaponHash)valor))
+                    j2.Weapons.Give((WeaponHash)valor,
+                        ArmaTieneMunicion(j1, valor) ? municion : 0, false, false);
+                else if (ArmaTieneMunicion(j1, valor))
+                    j2.Weapons[(WeaponHash)valor].Ammo = municion;
             }
 
             if (j1.Weapons.HasWeapon((WeaponHash)HashDesarmado))
@@ -191,8 +189,9 @@ namespace OfflineCoop
                 return;
 
             int municion = Municion(origen, hash);
-            if (ArmaTieneMunicion(origen, hash) && !destino.Weapons.HasWeapon((WeaponHash)hash))
-                destino.Weapons.Give((WeaponHash)hash, municion, false, false);
+            if (!destino.Weapons.HasWeapon((WeaponHash)hash))
+                destino.Weapons.Give((WeaponHash)hash,
+                    ArmaTieneMunicion(origen, hash) ? municion : 0, false, false);
             InicializarSnapshot(hash, origen, destino, municion);
         }
 
@@ -266,13 +265,12 @@ namespace OfflineCoop
             WeaponHash weaponHash = (WeaponHash)hash;
             if (hash != HashDesarmado)
             {
-                if (ArmaTieneMunicion(j1, hash) || ArmaTieneMunicion(j2, hash))
-                {
-                    if (!j1.Weapons.HasWeapon(weaponHash))
-                        j1.Weapons.Give(weaponHash, Municion(j2, hash), false, false);
-                    if (!j2.Weapons.HasWeapon(weaponHash))
-                        j2.Weapons.Give(weaponHash, Municion(j1, hash), false, false);
-                }
+                if (!j1.Weapons.HasWeapon(weaponHash))
+                    j1.Weapons.Give(weaponHash,
+                        ArmaTieneMunicion(j2, hash) ? Municion(j2, hash) : 0, false, false);
+                if (!j2.Weapons.HasWeapon(weaponHash))
+                    j2.Weapons.Give(weaponHash,
+                        ArmaTieneMunicion(j1, hash) ? Municion(j1, hash) : 0, false, false);
                 SincronizarMunicion(hash, j1, j2);
             }
 

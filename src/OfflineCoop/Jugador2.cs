@@ -152,6 +152,12 @@ namespace OfflineCoop
                 return;
 
             Ped jugador1 = Game.Player.Character;
+            if (jugador1 != null && jugador1.Exists() && !jugador1.IsDead &&
+                _ped != null && _ped.Exists() && !_ped.IsDead)
+            {
+                _tareasLimpiasMuerto = false;
+            }
+
             if (jugador1 == null || !jugador1.Exists() || jugador1.IsDead || _ped.IsDead)
             {
                 _estado = EstadoJ2.Muerto;
@@ -279,6 +285,9 @@ namespace OfflineCoop
                 _tieneUltimoObjetivo = false;
             }
 
+            if (_estado == EstadoJ2.CombateCuerpo)
+                return;
+
             if (_estado != EstadoJ2.EnPie)
             {
                 if (_ultimaOrden != EstadoJ2.Inactivo)
@@ -365,7 +374,8 @@ namespace OfflineCoop
             if (_armas.IndiceActual != 0)
                 _armas.EquiparDesarmado(Game.Player.Character, _ped);
 
-            ScriptTaskStatus estadoTarea = _ped.GetScriptTaskStatus(ScriptTaskNameHash.Combat);
+            ScriptTaskStatus estadoTarea =
+                _ped.GetScriptTaskStatus(ScriptTaskNameHash.CombatHatedTargetsAroundPed);
             if (estadoTarea != ScriptTaskStatus.Performing)
                 _ped.Task.CombatHatedTargetsAroundPed(5f, TaskCombatFlags.None);
             _estado = EstadoJ2.CombateCuerpo;
