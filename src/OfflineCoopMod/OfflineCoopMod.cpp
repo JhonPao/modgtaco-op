@@ -113,6 +113,8 @@ static CRITICAL_SECTION gCS;
 extern "C" __declspec(dllexport) void SetFrame2(int vista, int modo, int retraso, int capturar, int barras)
 {
     AsegurarInit();
+    // Si el subsistema quedo degradado no se reactiva ni se reutilizan recursos
+    if (gDegradado != 0) return;
     gVista = vista & 1;
     gModo = modo;
     gRetraso = retraso & 7;
@@ -134,6 +136,8 @@ static volatile LONG gArrancado;
 extern "C" __declspec(dllexport) int Ready()
 {
     AsegurarInit();
+    // Si el subsistema quedo degradado no se reactiva ni se reutilizan recursos
+    if (gDegradado != 0) return 0;
     if (InterlockedCompareExchange(&gArrancado, 1, 0) == 0)
     {
         Log("F6: iniciando");
@@ -604,11 +608,7 @@ static HRESULT STDMETHODCALLTYPE MiResizeBuffers(IDXGISwapChain* sc, UINT bc, UI
     AsegurarInit();
     EnterCriticalSection(&gCS);
     if (!LiberarAntesDeRedimensionar(fmt))
-    {
-        LeaveCriticalSection(&gCS);
-        Log("resize: omitido por espera de GPU fallida");
-        return E_FAIL;
-    }
+        Log("resize: se deja degradado y se reenvia al resize original");
     HRESULT r = oResizeBuffers ? oResizeBuffers(sc, bc, w, h, fmt, flags) : E_FAIL;
     LeaveCriticalSection(&gCS);
     return r;
@@ -619,11 +619,7 @@ static HRESULT STDMETHODCALLTYPE MiResizeBuffers1(IDXGISwapChain3* sc, UINT bc, 
     AsegurarInit();
     EnterCriticalSection(&gCS);
     if (!LiberarAntesDeRedimensionar(fmt))
-    {
-        LeaveCriticalSection(&gCS);
-        Log("resize1: omitido por espera de GPU fallida");
-        return E_FAIL;
-    }
+        Log("resize1: se deja degradado y se reenvia al resize original");
     HRESULT r = oResizeBuffers1 ? oResizeBuffers1(sc, bc, w, h, fmt, flags, nodo, cola) : E_FAIL;
     LeaveCriticalSection(&gCS);
     return r;
